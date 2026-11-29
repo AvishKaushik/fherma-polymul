@@ -471,7 +471,15 @@ __constant__ PrimeC c_prime[128];
 HD inline u32 funnel_r(u32 lo, u32 hi, unsigned s) {
     return (u32)((((u64)hi << 32) | lo) >> (s & 31));
 }
-HD inline u32 cond_sub(u32 x, u32 m) { return x >= m ? x - m : x; }
+// x >= m ? x - m : x, as min(x, x - m): the subtraction wraps to a huge value when x < m.
+HD inline u32 cond_sub(u32 x, u32 m) {
+#ifdef __CUDA_ARCH__
+    return umin(x, x - m);
+#else
+    const u32 t = x - m;
+    return t < x ? t : x;
+#endif
+}
 // x*w mod p up to a multiple of p, in [0, 2p), for ANY 32-bit x; w' = floor(w 2^32 / p)
 HD inline u32 shoup_lazy(u32 y, u32 w, u32 ws, u32 p) { return y * w - mulhi32(y, ws) * p; }
 
