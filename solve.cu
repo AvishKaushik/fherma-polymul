@@ -20,6 +20,7 @@
 #include "fherma.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -41,6 +42,7 @@
 // kernels below are compiled unchanged for the GPU and for this emulator, so
 // the CPU tests exercise the same indexing, shared-memory use and barriers.
 namespace emu {
+struct uint2 { unsigned x, y; };
 struct dim3 {
     unsigned x, y, z;
     dim3(unsigned x_ = 1, unsigned y_ = 1, unsigned z_ = 1) : x(x_), y(y_), z(z_) {}
@@ -80,6 +82,7 @@ inline void launch(dim3 grid, dim3 block, size_t smem, const std::function<void(
 }
 }  // namespace emu
 using emu::dim3;
+using emu::uint2;
 #define threadIdx (emu::tidx)
 #define blockIdx (emu::blk->bid)
 #define blockDim (emu::blk->bdim)
@@ -950,6 +953,148 @@ k4b_crt(const u32* __restrict__ y, const u32* __restrict__ vin, u32* __restrict_
     }
 }
 
+
+// ------------------------------------------------------------------ K4 fused
+// K4a + K4b in one kernel (saves writing and re-reading the y values).
+// grid (TILE/16, E), block 32*nDT.  A block owns 16 groups k = kb..kb+15 and so
+// the 128 coefficients k + j*TILE (j = 0..7); coefficient index c = kl + 16 j.
+constexpr unsigned kYStr = 144;     // row stride of the y tile (== 16 mod 32)
+__global__ void __launch_bounds__(256, 1)
+k4_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0) {
+    DYN_SMEM(u32, sm);
+    const unsigned N = T.N, R = T.R, L = T.L, NDP = T.NDP, TILE = T.TILE;
+    const unsigned nDT = NDP / kTd;
+    const unsigned RS = NDP | 1u;
+    const unsigned tid = threadIdx.x, lane = tid & 31, dt = tid >> 5;
+    const unsigned nthreads = blockDim.x;
+    const unsigned kb = blockIdx.x * 16, kl = tid & 15;
+    const size_t e = blockIdx.y;
+    const u32* rbase = ra + e * (size_t)R * N;
+    u32* Ys = sm;                                           // [kPR][kYStr]; later Ds
+    const unsigned ysz = kPR * kYStr, dsz = 128 * RS;
+    const unsigned region = ysz > dsz ? ysz : dsz;
+    u32* Cs = sm + region;                                  // [nDT][128][2]  (== part, floats)
+    float* part = reinterpret_cast<float*>(Cs);             // [nthreads/16][128]
+    u32* vs = Cs + 256 * nDT;                               // [128]
+
+    u64 acc[4][kTd];
+#pragma unroll
+    for (int cc = 0; cc < 4; ++cc)
+#pragma unroll
+        for (unsigned u = 0; u < kTd; ++u) acc[cc][u] = 0;
+    float sf[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) sf[j] = 0.f;
+
+    for (unsigned i0 = 0; i0 < R; i0 += kPR) {
+        const unsigned cnt = (R - i0 < kPR) ? (R - i0) : kPR;
+        for (unsigned task = tid; task < cnt * 16; task += nthreads) {
+            const unsigned ir = task >> 4, i = i0 + ir;      // (task & 15) == kl
+            const u32 p = T.p[i], p2 = 2 * p, kadd = T.kadd[i], ip = T.invP[i], ips = T.invPs[i];
+            const float rc = T.rcp[i];
+            const u32* row = rbase + (size_t)i * N + kb + kl;
+            u32 x[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) x[j] = row[(size_t)j * TILE];
+            u32 w[7], ws[7];
+            const u32* tp = T.ipsi + (size_t)i * N + 1;
+            const u32* tps = T.ipsis + (size_t)i * N + 1;
+#pragma unroll
+            for (int q = 0; q < 7; ++q) { w[q] = __ldg(tp + q); ws[q] = __ldg(tps + q); }
+            net_inv<3>(x, w, ws, p, p2);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                u32 v = cond_sub(x[j], p);
+                v = cond_sub(v + kadd, p);
+                const u32 y = cond_sub(shoup_lazy(v, ip, ips, p), p);
+                Ys[ir * kYStr + kl + 16 * j] = y;
+                sf[j] = fmaf((float)y, rc, sf[j]);
+            }
+        }
+        __syncthreads();
+        for (unsigned ir = 0; ir < cnt; ++ir) {
+            u32 yv[4];
+#pragma unroll
+            for (int cc = 0; cc < 4; ++cc) yv[cc] = Ys[ir * kYStr + cc * 32 + lane];
+            const u32* mrow = T.mtab + (size_t)(i0 + ir) * NDP + dt * kTd;
+            u32 m[kTd];
+#pragma unroll
+            for (unsigned u = 0; u < kTd; u += 2) {
+                const uint2 mv = __ldg(reinterpret_cast<const uint2*>(mrow + u));
+                m[u] = mv.x; m[u + 1] = mv.y;
+            }
+#pragma unroll
+            for (int cc = 0; cc < 4; ++cc)
+#pragma unroll
+                for (unsigned u = 0; u < kTd; ++u) acc[cc][u] += (u64)yv[cc] * m[u];
+        }
+        __syncthreads();
+    }
+    // v = floor(sum_i y_i / p_i + 1/4), summed over the threads sharing a group
+#pragma unroll
+    for (int j = 0; j < 8; ++j) part[(tid >> 4) * 128 + kl + 16 * j] = sf[j];
+    __syncthreads();
+    for (unsigned c = tid; c < 128; c += nthreads) {
+        float s = 0.f;
+        for (unsigned w2 = 0; w2 < (nthreads >> 4); ++w2) s += part[w2 * 128 + c];
+        vs[c] = (u32)floorf(s + 0.25f);
+    }
+    __syncthreads();
+    u32 dg[4][kTd];
+    u64 co[4];
+#pragma unroll
+    for (int cc = 0; cc < 4; ++cc) {
+        const u32 v = vs[cc * 32 + lane];
+        u64 carry = 0;
+#pragma unroll
+        for (unsigned u = 0; u < kTd; ++u) {
+            const u64 t = acc[cc][u] + (u64)v * __ldg(T.pneg + dt * kTd + u) + carry;
+            dg[cc][u] = (u32)(t & ((1u << kOutW) - 1));
+            carry = t >> kOutW;
+        }
+        co[cc] = carry;
+    }
+    __syncthreads();                                        // part (== Cs) is dead from here on
+    u32* Ds = sm;
+#pragma unroll
+    for (int cc = 0; cc < 4; ++cc) {
+        const unsigned c = cc * 32 + lane;
+#pragma unroll
+        for (unsigned u = 0; u < kTd; ++u) Ds[c * RS + dt * kTd + u] = dg[cc][u];
+        Cs[(dt * 128 + c) * 2] = (u32)co[cc];
+        Cs[(dt * 128 + c) * 2 + 1] = (u32)(co[cc] >> 32);
+    }
+    __syncthreads();
+    for (unsigned c = tid; c < 128; c += nthreads) {
+        u32 t[kMaxL + 6];
+        for (unsigned j = 0; j < kMaxL + 6; ++j) t[j] = 0;
+        u64 carry = 0, buf = 0;
+        unsigned nb = 0, nl = 0;
+        for (unsigned dt2 = 0; dt2 < nDT; ++dt2) {
+            for (unsigned u = 0; u < kTd; ++u) {
+                const u64 tt = (u64)Ds[c * RS + dt2 * kTd + u] + carry;
+                const u32 dgt = (u32)(tt & ((1u << kOutW) - 1));
+                carry = tt >> kOutW;
+                buf |= (u64)dgt << nb;
+                nb += kOutW;
+                if (nb >= 32) { t[nl++] = (u32)buf; buf >>= 32; nb -= 32; }
+            }
+            carry += (u64)Cs[(dt2 * 128 + c) * 2] | ((u64)Cs[(dt2 * 128 + c) * 2 + 1] << 32);
+        }
+        if (nb > 0) t[nl++] = (u32)buf;
+        u32 r[kMaxL + 2];
+        barrett_tail(t, L, T.qv, T.mu, r);
+        for (unsigned j = 0; j < L; ++j) Ds[c * RS + j] = r[j];
+    }
+    __syncthreads();
+    u32* dst = out + (elem0 + e) * (size_t)N * L;
+    for (unsigned idx = tid; idx < 128 * L; idx += nthreads) {
+        const unsigned c = idx / L, j = idx - c * L;
+        const size_t pos = (size_t)kb + (c & 15) + (size_t)(c >> 4) * TILE;
+        dst[pos * L + j] = Ds[c * RS + j];
+    }
+}
+
 }  // namespace fast
 
 // ============================================================ host side
@@ -1066,6 +1211,7 @@ struct FastCtx {
     unsigned R = 0, D = 0, ND = 0, NDP = 0, nDT = 0, TILE = 0, tileLog = 0;
     u32 *ra = nullptr, *rb = nullptr, *vbuf = nullptr;
     unsigned Emax = 4, E = 1, nt2 = 0;
+    bool fuse4 = false;      // K4a+K4b fused into one kernel
     // profile of the chosen configuration, milliseconds per batch element
     double ms_k1 = 0, ms_k2 = 0, ms_k4a = 0, ms_k4b = 0, ms_total = 0, ms_old = 0;
     std::string note;
@@ -1348,6 +1494,11 @@ void fx_copy_const(const std::vector<u32>& v) {
 
 size_t fx_smem_k1(const FastCtx& x) { return ((size_t)32 * fast::kLstage + (size_t)8 * x.D * 32) * 4; }
 size_t fx_smem_k2(const FastCtx& x) { return 2 * ((size_t)x.TILE + (x.TILE >> 3) + 8) * 4; }
+size_t fx_smem_k4f(const FastCtx& x) {
+    const size_t RS = x.NDP | 1u;
+    const size_t region = std::max<size_t>((size_t)fast::kPR * fast::kYStr, 128 * RS);
+    return (region + (size_t)x.nDT * 256 + 128) * 4;
+}
 size_t fx_smem_k4a() { return (size_t)8 * 256 * 4; }
 size_t fx_smem_k4b(const FastCtx& x) {
     const size_t RS = x.NDP | 1u;
@@ -1486,6 +1637,7 @@ void fast_build(State* s, const Big& q, unsigned W) {
     ck(cudaFuncSetAttribute(fast::k1_convert, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1(x)), "smem k1");
     ck(cudaFuncSetAttribute(fast::k2_ntt, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)), "smem k2");
     ck(cudaFuncSetAttribute(fast::k4b_crt, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k4b(x)), "smem k4b");
+    ck(cudaFuncSetAttribute(fast::k4_fused, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k4f(x)), "smem k4f");
 #endif
     x.built = true;
 }
@@ -1530,14 +1682,28 @@ void fx_launch_k4b(const FastCtx& x, u32* c, size_t elem0, unsigned E) {
 #endif
 }
 
+void fx_launch_k4f(const FastCtx& x, u32* c, size_t elem0, unsigned E) {
+    dim3 grid(x.TILE / 16, E);
+#ifdef FHERMA_CPU_EMU
+    emu::launch(grid, dim3(32 * x.nDT), fx_smem_k4f(x), [&] { fast::k4_fused(x.ra, c, x.ft, elem0); });
+#else
+    fast::k4_fused<<<grid, 32 * x.nDT, fx_smem_k4f(x)>>>(x.ra, c, x.ft, elem0);
+    sync_check("fast k4 fused");
+#endif
+}
+
 void run_fast(State* s, const u32* a, const u32* b, u32* c, size_t B) {
     FastCtx& x = s->fx;
     for (size_t e0 = 0; e0 < B; e0 += x.E) {
         const unsigned E = (unsigned)std::min<size_t>(x.E, B - e0);
         fx_launch_k1(x, a + e0 * (size_t)s->N * s->L, b + e0 * (size_t)s->N * s->L, 0, E);
         fx_launch_k2(x, E);
-        fx_launch_k4a(x, E);
-        fx_launch_k4b(x, c + e0 * (size_t)s->N * s->L, 0, E);
+        if (x.fuse4) {
+            fx_launch_k4f(x, c + e0 * (size_t)s->N * s->L, 0, E);
+        } else {
+            fx_launch_k4a(x, E);
+            fx_launch_k4b(x, c + e0 * (size_t)s->N * s->L, 0, E);
+        }
     }
 }
 
@@ -1629,9 +1795,14 @@ double fx_time_ms(State* s, const TestBatch& t, double* parts) {
         ck(cudaEventRecord(ev[1]), "rec");
         fx_launch_k2(x, E);
         ck(cudaEventRecord(ev[2]), "rec");
-        fx_launch_k4a(x, E);
-        ck(cudaEventRecord(ev[3]), "rec");
-        fx_launch_k4b(x, t.c1 + e0 * per, 0, E);
+        if (x.fuse4) {
+            ck(cudaEventRecord(ev[3]), "rec");
+            fx_launch_k4f(x, t.c1 + e0 * per, 0, E);
+        } else {
+            fx_launch_k4a(x, E);
+            ck(cudaEventRecord(ev[3]), "rec");
+            fx_launch_k4b(x, t.c1 + e0 * per, 0, E);
+        }
         ck(cudaEventRecord(ev[4]), "rec");
         ck(cudaEventSynchronize(ev[4]), "sync");
         for (int k = 0; k < 4; ++k) {
@@ -1661,33 +1832,49 @@ bool fx_matches(State* s, TestBatch& t, std::string& why) {
     return true;
 }
 
-// Verify the fast path against the old one, then pick E / threads by timing.
+// Verify the fast path against the old one, then pick the launch shape by timing.
 void fast_tune(State* s, unsigned W, unsigned B) {
     FastCtx& x = s->fx;
+    const auto t_start = std::chrono::steady_clock::now();
+    auto elapsed = [&] {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    };
     const unsigned Bt = std::max<unsigned>(3, std::min<unsigned>(B, 8));
     TestBatch t;
     make_test_inputs(s, W, t, Bt);
     std::string why;
-    x.E = 1; x.nt2 = std::max<unsigned>(1, x.TILE / 16);
+    x.E = 1; x.nt2 = std::max<unsigned>(1, x.TILE / 16); x.fuse4 = false;
     if (!fx_matches(s, t, why)) { x.ok = false; x.note = why; free_test_batch(t); return; }
     x.ok = true;
 #ifndef FHERMA_CPU_EMU
-    double best = 1e30; unsigned bE = 1, bNt = x.nt2;
+    struct Cfg { double ms = 1e30; unsigned E = 1, nt2 = 0; };
+    Cfg best[2];
     const unsigned divs[2] = {16, 32};
     const unsigned Es[3] = {1, 2, 4};
-    for (unsigned di = 0; di < 2; ++di)
-        for (unsigned ei = 0; ei < 3; ++ei) {
-            x.E = Es[ei]; x.nt2 = std::max<unsigned>(1, x.TILE / divs[di]);
-            try {
-                fx_time_ms(s, t, nullptr);                       // warm up
-                double m = 1e30;
-                for (int rep = 0; rep < 3; ++rep) m = std::min(m, fx_time_ms(s, t, nullptr));
-                if (m < best) { best = m; bE = x.E; bNt = x.nt2; }
-            } catch (const std::exception&) { cudaGetLastError(); }
-        }
-    x.E = bE; x.nt2 = bNt;
-    // re-verify the chosen configuration and record its profile
-    if (!fx_matches(s, t, why)) { x.ok = false; x.note = why; free_test_batch(t); return; }
+    for (int fz = 0; fz < 2; ++fz)
+        for (unsigned di = 0; di < 2; ++di)
+            for (unsigned ei = 0; ei < 3; ++ei) {
+                if (elapsed() > 40.0) continue;               // bound the time spent tuning
+                x.fuse4 = fz != 0; x.E = Es[ei]; x.nt2 = std::max<unsigned>(1, x.TILE / divs[di]);
+                try {
+                    fx_time_ms(s, t, nullptr);                // warm up
+                    double m = 1e30;
+                    for (int rep = 0; rep < 3; ++rep) m = std::min(m, fx_time_ms(s, t, nullptr));
+                    if (m < best[fz].ms) { best[fz].ms = m; best[fz].E = x.E; best[fz].nt2 = x.nt2; }
+                } catch (const std::exception&) { cudaGetLastError(); }
+            }
+    // try the faster mode first; each candidate must reproduce the verified result
+    int order[2] = {0, 1};
+    if (best[1].ms < best[0].ms) { order[0] = 1; order[1] = 0; }
+    bool chosen = false;
+    for (int k = 0; k < 2 && !chosen; ++k) {
+        const int fz = order[k];
+        if (best[fz].ms >= 1e29) continue;
+        x.fuse4 = fz != 0; x.E = best[fz].E; x.nt2 = best[fz].nt2;
+        std::string w2;
+        if (fx_matches(s, t, w2)) chosen = true; else why = w2;
+    }
+    if (!chosen) { x.ok = false; x.note = why.empty() ? "no valid fast configuration" : why; free_test_batch(t); return; }
     double parts[4] = {0, 0, 0, 0};
     double tot = 1e30;
     for (int rep = 0; rep < 3; ++rep) {
@@ -1705,6 +1892,10 @@ void fast_tune(State* s, unsigned W, unsigned B) {
         // never be slower than the pipeline we already trust
         if (x.ms_total > x.ms_old) { x.ok = false; x.note = "old pipeline is faster"; }
     }
+#else
+    // emulation: also check the fused kernel against the verified pipeline
+    x.fuse4 = true;
+    if (!fx_matches(s, t, why)) { x.ok = false; x.note = "fused: " + why; free_test_batch(t); return; }
 #endif
     free_test_batch(t);
 }
@@ -1965,6 +2156,7 @@ std::vector<std::pair<std::string, double>> fherma_metrics(void* state) {
     m.emplace_back("fast_path", x.ok ? 1.0 : 0.0);
     m.emplace_back("rns_primes", (double)x.R);
     m.emplace_back("elems_per_launch", (double)x.E);
+    m.emplace_back("k4_fused", x.fuse4 ? 1.0 : 0.0);
     m.emplace_back("k2_threads", (double)x.nt2);
     m.emplace_back("ms_per_elem_k1_convert", x.ms_k1);
     m.emplace_back("ms_per_elem_k2_ntt", x.ms_k2);
