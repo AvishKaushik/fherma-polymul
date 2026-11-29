@@ -93,6 +93,8 @@ using emu::uint2;
 #define __launch_bounds__(...)
 #define __ldg(p) (*(p))
 #define __ldcs(p) (*(p))
+#define clock64() 0ll
+inline unsigned __float_as_uint(float f) { unsigned u; std::memcpy(&u, &f, 4); return u; }
 #define __stcs(p, v) (*(p) = (v))
 #define DYN_SMEM(type, name) type* name = reinterpret_cast<type*>(emu::blk->smem.data())
 #else
@@ -456,6 +458,15 @@ struct FT {                          // tables, passed to kernels by value
 };
 
 __constant__ u32 c_conv[128 * 64];   // [prime][digit] = 2^(28 d + 32) mod p
+// Everything a kernel needs about one prime, in constant memory so that the
+// (warp-uniform) reads cost no global-memory latency.
+struct PrimeC {
+    u32 p, pinv, r32, kadd, invP, invPs, nr, nrs;
+    float rcp;
+    u32 tw[14];      // forward radix-8 twiddles psi[1..7] (w) then their Shoup companions
+    u32 twi[14];     // inverse radix-8 twiddles from the forward table (mirrored), w then w'
+};
+__constant__ PrimeC c_prime[128];
 
 HD inline u32 funnel_r(u32 lo, u32 hi, unsigned s) {
     return (u32)((((u64)hi << 32) | lo) >> (s & 31));
@@ -635,9 +646,30 @@ k1_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
     u32* raw = sm;                       // 32 * L staged limbs
     u32* dig = sm + 32 * kLstage;        // [8][D][32] 28-bit digits
 
+    // The limbs of run j+1 are loaded into registers while run j is being turned
+    // into digits, so the global-memory latency overlaps with useful work.
+    constexpr unsigned kPre = (32 * kLstage + kNW1 * 32 - 1) / (kNW1 * 32);   // words per thread
+    const unsigned rawn = 32 * L;
+    u32 pre[kPre];
+#pragma unroll
+    for (unsigned q = 0; q < kPre; ++q) {
+        const unsigned idx = tid + q * nthreads;
+        pre[q] = idx < rawn ? __ldcs(limbs + (size_t)k0 * L + idx) : 0u;
+    }
     for (unsigned j = 0; j < 8; ++j) {
-        const u32* src = limbs + (size_t)(k0 + j * TILE) * L;
-        for (unsigned idx = tid; idx < 32 * L; idx += nthreads) raw[idx] = __ldcs(src + idx);
+#pragma unroll
+        for (unsigned q = 0; q < kPre; ++q) {
+            const unsigned idx = tid + q * nthreads;
+            if (idx < rawn) raw[idx] = pre[q];
+        }
+        if (j + 1 < 8) {
+            const u32* nsrc = limbs + (size_t)(k0 + (j + 1) * TILE) * L;
+#pragma unroll
+            for (unsigned q = 0; q < kPre; ++q) {
+                const unsigned idx = tid + q * nthreads;
+                pre[q] = idx < rawn ? __ldcs(nsrc + idx) : 0u;
+            }
+        }
         __syncthreads();
         for (unsigned item = tid; item < 32 * D; item += nthreads) {
             const unsigned c = item & 31, d = item >> 5;
@@ -672,15 +704,13 @@ k1_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
         for (int pp = 0; pp < 4; ++pp) {
             const unsigned prime = qd * 4 + pp;
             if (prime >= R) continue;
-            const u32 p = T.p[prime], pinv = T.pinv[prime], r32 = T.r32[prime];
+            const u32 p = c_prime[prime].p, pinv = c_prime[prime].pinv, r32 = c_prime[prime].r32;
             u32 r[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) r[j] = reduce_acc(acc[j][pp], p, pinv, r32);
             u32 w[7], ws[7];
-            const u32* tp = T.psi + (size_t)prime * N + 1;
-            const u32* tps = T.psis + (size_t)prime * N + 1;
 #pragma unroll
-            for (int i = 0; i < 7; ++i) { w[i] = __ldg(tp + i); ws[i] = __ldg(tps + i); }
+            for (int i = 0; i < 7; ++i) { w[i] = c_prime[prime].tw[i]; ws[i] = c_prime[prime].tw[7 + i]; }
             net_fwd<3>(r, w, ws, p, 2 * p);
             u32* o = res + (size_t)prime * N + k0 + lane;
 #pragma unroll
@@ -740,29 +770,44 @@ DEV void unit_geo(const K2Ctx& c, unsigned lt, unsigned w, unsigned& base, unsig
 }
 
 // Forward pass.  from_g: read straight from global; else from shared memory.
-// Result goes to shared memory.
+// Result goes to shared memory.  The twiddles of a batch of CH units are loaded
+// first, so their global-memory latency is paid once per batch, not per unit.
 template <int K>
 DEV void fwd_pass(const K2Ctx& c, unsigned lt, bool from_g) {
+    constexpr int CH = (K == 3) ? 2 : (K == 2 ? 4 : 8);
     const unsigned U = c.TILE >> K;
-    for (unsigned w = c.tid; w < U; w += c.NT) {
-        unsigned base, dsh, q0;
-        unit_geo<K>(c, lt, w, base, dsh, q0);
-        u32 xa[1 << K], xb[1 << K];
+    for (unsigned w0 = c.tid; w0 < U; w0 += c.NT * CH) {
+        u32 tw[CH][1 << K], tws[CH][1 << K];
 #pragma unroll
-        for (int j = 0; j < (1 << K); ++j) {
-            const unsigned pos = base + ((unsigned)j << dsh);
-            xa[j] = from_g ? c.gA[pos] : c.sA[padi(pos)];
-            xb[j] = from_g ? c.gB[pos] : c.sB[padi(pos)];
+        for (int u = 0; u < CH; ++u) {
+            const unsigned w = w0 + (unsigned)u * c.NT;
+            if (w < U) {
+                unsigned base, dsh, q0;
+                unit_geo<K>(c, lt, w, base, dsh, q0);
+                tw_load<K>(tw[u], tws[u], c.psi, c.psis, q0);
+            }
         }
-        u32 tw[(1 << K)], tws[(1 << K)];
-        tw_load<K>(tw, tws, c.psi, c.psis, q0);
-        net_fwd<K>(xa, tw, tws, c.p, c.p2);
-        net_fwd<K>(xb, tw, tws, c.p, c.p2);
 #pragma unroll
-        for (int j = 0; j < (1 << K); ++j) {
-            const unsigned pos = base + ((unsigned)j << dsh);
-            c.sA[padi(pos)] = xa[j];
-            c.sB[padi(pos)] = xb[j];
+        for (int u = 0; u < CH; ++u) {
+            const unsigned w = w0 + (unsigned)u * c.NT;
+            if (w >= U) continue;
+            unsigned base, dsh, q0;
+            unit_geo<K>(c, lt, w, base, dsh, q0);
+            u32 xa[1 << K], xb[1 << K];
+#pragma unroll
+            for (int j = 0; j < (1 << K); ++j) {
+                const unsigned pos = base + ((unsigned)j << dsh);
+                xa[j] = from_g ? c.gA[pos] : c.sA[padi(pos)];
+                xb[j] = from_g ? c.gB[pos] : c.sB[padi(pos)];
+            }
+            net_fwd<K>(xa, tw[u], tws[u], c.p, c.p2);
+            net_fwd<K>(xb, tw[u], tws[u], c.p, c.p2);
+#pragma unroll
+            for (int j = 0; j < (1 << K); ++j) {
+                const unsigned pos = base + ((unsigned)j << dsh);
+                c.sA[padi(pos)] = xa[j];
+                c.sB[padi(pos)] = xb[j];
+            }
         }
     }
 }
@@ -774,6 +819,9 @@ DEV void turn_pass(const K2Ctx& c, unsigned lt, bool from_g, bool to_g) {
     for (unsigned w = c.tid; w < U; w += c.NT) {
         unsigned base, dsh, q0;
         unit_geo<K>(c, lt, w, base, dsh, q0);
+        u32 tw[(1 << K)], tws[(1 << K)], twr[(1 << K)], twrs[(1 << K)];
+        tw_load<K>(tw, tws, c.psi, c.psis, q0);                          // forward
+        tw_load_rev<K>(twr, twrs, c.psi, c.psis, q0, c.N >> (lt + 1));   // inverse
         u32 xa[1 << K], xb[1 << K];
 #pragma unroll
         for (int j = 0; j < (1 << K); ++j) {
@@ -781,14 +829,11 @@ DEV void turn_pass(const K2Ctx& c, unsigned lt, bool from_g, bool to_g) {
             xa[j] = from_g ? c.gA[pos] : c.sA[padi(pos)];
             xb[j] = from_g ? c.gB[pos] : c.sB[padi(pos)];
         }
-        u32 tw[(1 << K)], tws[(1 << K)];
-        tw_load<K>(tw, tws, c.psi, c.psis, q0);
         net_fwd<K>(xa, tw, tws, c.p, c.p2);
         net_fwd<K>(xb, tw, tws, c.p, c.p2);
 #pragma unroll
         for (int j = 0; j < (1 << K); ++j) xa[j] = pw_mul(xa[j], xb[j], c.p, c.pinv, c.nr, c.nrs);
-        tw_load_rev<K>(tw, tws, c.psi, c.psis, q0, c.N >> (lt + 1));
-        net_inv_f<K>(xa, tw, tws, c.p, c.p2);
+        net_inv_f<K>(xa, twr, twrs, c.p, c.p2);
 #pragma unroll
         for (int j = 0; j < (1 << K); ++j) {
             const unsigned pos = base + ((unsigned)j << dsh);
@@ -798,20 +843,34 @@ DEV void turn_pass(const K2Ctx& c, unsigned lt, bool from_g, bool to_g) {
 }
 template <int K>
 DEV void inv_pass(const K2Ctx& c, unsigned lt, bool to_g) {
+    constexpr int CH = (K == 3) ? 2 : (K == 2 ? 4 : 8);
     const unsigned U = c.TILE >> K;
-    for (unsigned w = c.tid; w < U; w += c.NT) {
-        unsigned base, dsh, q0;
-        unit_geo<K>(c, lt, w, base, dsh, q0);
-        u32 xa[1 << K];
+    for (unsigned w0 = c.tid; w0 < U; w0 += c.NT * CH) {
+        u32 tw[CH][1 << K], tws[CH][1 << K];
 #pragma unroll
-        for (int j = 0; j < (1 << K); ++j) xa[j] = c.sA[padi(base + ((unsigned)j << dsh))];
-        u32 tw[(1 << K)], tws[(1 << K)];
-        tw_load_rev<K>(tw, tws, c.psi, c.psis, q0, c.N >> (lt + 1));
-        net_inv_f<K>(xa, tw, tws, c.p, c.p2);
+        for (int u = 0; u < CH; ++u) {
+            const unsigned w = w0 + (unsigned)u * c.NT;
+            if (w < U) {
+                unsigned base, dsh, q0;
+                unit_geo<K>(c, lt, w, base, dsh, q0);
+                tw_load_rev<K>(tw[u], tws[u], c.psi, c.psis, q0, c.N >> (lt + 1));
+            }
+        }
 #pragma unroll
-        for (int j = 0; j < (1 << K); ++j) {
-            const unsigned pos = base + ((unsigned)j << dsh);
-            if (to_g) c.gA[pos] = xa[j]; else c.sA[padi(pos)] = xa[j];
+        for (int u = 0; u < CH; ++u) {
+            const unsigned w = w0 + (unsigned)u * c.NT;
+            if (w >= U) continue;
+            unsigned base, dsh, q0;
+            unit_geo<K>(c, lt, w, base, dsh, q0);
+            u32 xa[1 << K];
+#pragma unroll
+            for (int j = 0; j < (1 << K); ++j) xa[j] = c.sA[padi(base + ((unsigned)j << dsh))];
+            net_inv_f<K>(xa, tw[u], tws[u], c.p, c.p2);
+#pragma unroll
+            for (int j = 0; j < (1 << K); ++j) {
+                const unsigned pos = base + ((unsigned)j << dsh);
+                if (to_g) c.gA[pos] = xa[j]; else c.sA[padi(pos)] = xa[j];
+            }
         }
     }
 }
@@ -873,14 +932,16 @@ k4a_inv(u32* __restrict__ ra, u32* __restrict__ vout, FT T) {
 #pragma unroll
     for (int j = 0; j < 8; ++j) sf[j] = 0.f;
     for (unsigned i = wid; i < R; i += 8) {
-        const u32 p = T.p[i], p2 = 2 * p, kadd = T.kadd[i], ip = T.invP[i], ips = T.invPs[i];
-        const float rc = T.rcp[i];
+        const u32 p = c_prime[i].p, p2 = 2 * p, kadd = c_prime[i].kadd;
+        const u32 ip = c_prime[i].invP, ips = c_prime[i].invPs;
+        const float rc = c_prime[i].rcp;
         u32* row = base + (size_t)i * N + k;
         u32 x[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) x[j] = row[(size_t)j * TILE];
         u32 w[7], ws[7];
-        tw8_inv(w, ws, T.psi + (size_t)i * N, T.psis + (size_t)i * N);
+#pragma unroll
+        for (int q = 0; q < 7; ++q) { w[q] = c_prime[i].twi[q]; ws[q] = c_prime[i].twi[7 + q]; }
         net_inv_f<3>(x, w, ws, p, p2);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -1039,14 +1100,16 @@ k4_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0) 
         const unsigned cnt = (R - i0 < kPR) ? (R - i0) : kPR;
         for (unsigned task = tid; task < cnt * 16; task += nthreads) {
             const unsigned ir = task >> 4, i = i0 + ir;      // (task & 15) == kl
-            const u32 p = T.p[i], p2 = 2 * p, kadd = T.kadd[i], ip = T.invP[i], ips = T.invPs[i];
-            const float rc = T.rcp[i];
+            const u32 p = c_prime[i].p, p2 = 2 * p, kadd = c_prime[i].kadd;
+            const u32 ip = c_prime[i].invP, ips = c_prime[i].invPs;
+            const float rc = c_prime[i].rcp;
             const u32* row = rbase + (size_t)i * N + kb + kl;
             u32 x[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) x[j] = row[(size_t)j * TILE];
             u32 w[7], ws[7];
-            tw8_inv(w, ws, T.psi + (size_t)i * N, T.psis + (size_t)i * N);
+#pragma unroll
+            for (int q = 0; q < 7; ++q) { w[q] = c_prime[i].twi[q]; ws[q] = c_prime[i].twi[7 + q]; }
             net_inv_f<3>(x, w, ws, p, p2);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -1139,6 +1202,42 @@ k4_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0) 
         const size_t pos = (size_t)kb + (c & 15) + (size_t)(c >> 4) * TILE;
         __stcs(dst + pos * L + j, Ds[c * RS + j]);
     }
+}
+
+
+// ------------------------------------------------------------ calibration
+// Measures, on the real device, how many of each instruction one SM retires per
+// clock.  One block of 1024 threads per SM; eight independent chains per thread.
+template <int MODE>
+__global__ void __launch_bounds__(1024, 1) k_bench(unsigned long long* out, unsigned iters, u32 seed) {
+    u32 x = seed + threadIdx.x * 2654435761u;
+    const u32 y0 = seed ^ (threadIdx.x * 40503u + 1u);
+    u32 yq[8];
+    float fyq[8];
+    u64 a[8]; u32 b[8]; float f[8];
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {                 // a different operand per chain: no CSE possible
+        yq[q] = y0 + (u32)q * 0x01010101u + 1u;
+        fyq[q] = 1.0f + (float)(yq[q] & 255) * 1e-3f;
+        a[q] = q; b[q] = q * 3u; f[q] = (float)q;
+    }
+    const float fx = 1.0000001f;
+    const long long t0 = clock64();
+    for (unsigned i = 0; i < iters; ++i) {
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            if (MODE == 0) a[q] += (u64)x * yq[q];             // IMAD.WIDE.U32 with 64-bit accumulate
+            else if (MODE == 1) b[q] += x * yq[q];             // IMAD
+            else if (MODE == 2) b[q] = b[q] + x + yq[q];       // IADD3
+            else f[q] = fmaf(f[q], fx, fyq[q]);                // FFMA
+        }
+        x += 0x9E3779B9u;
+    }
+    const long long t1 = clock64();
+    u64 sink = 0;
+#pragma unroll
+    for (int q = 0; q < 8; ++q) sink += a[q] + b[q] + (u64)__float_as_uint(f[q]);
+    if (threadIdx.x == 0) { out[blockIdx.x * 2] = (unsigned long long)(t1 - t0); out[blockIdx.x * 2 + 1] = sink; }
 }
 
 }  // namespace fast
@@ -1264,6 +1363,9 @@ struct FastCtx {
     size_t max_window = 0, max_persist = 0;
     // profile of the chosen configuration, milliseconds per batch element
     double ms_k1 = 0, ms_k2 = 0, ms_k4a = 0, ms_k4b = 0, ms_total = 0, ms_old = 0;
+    // device calibration (ops per clock per SM; SM clock in MHz; DRAM copy GB/s)
+    double b_imadwide = 0, b_imad32 = 0, b_iadd = 0, b_ffma = 0, b_mhz = 0, b_dram = 0;
+    int b_sms = 0;
     std::string note;
 };
 
@@ -1536,9 +1638,15 @@ std::vector<u32> to_digits(const Big& v, unsigned w, unsigned count) {
 void fx_copy_const(const std::vector<u32>& v) {
     std::memcpy(fast::c_conv, v.data(), v.size() * sizeof(u32));
 }
+void fx_copy_prime(const std::vector<fast::PrimeC>& v) {
+    std::memcpy(fast::c_prime, v.data(), v.size() * sizeof(fast::PrimeC));
+}
 #else
 void fx_copy_const(const std::vector<u32>& v) {
     ck(cudaMemcpyToSymbol(fast::c_conv, v.data(), v.size() * sizeof(u32)), "c_conv upload");
+}
+void fx_copy_prime(const std::vector<fast::PrimeC>& v) {
+    ck(cudaMemcpyToSymbol(fast::c_prime, v.data(), v.size() * sizeof(fast::PrimeC)), "c_prime upload");
 }
 #endif
 
@@ -1674,6 +1782,25 @@ void fast_build(State* s, const Big& q, unsigned W) {
     T.N = N; T.R = R; T.L = L; T.D = x.D; T.ND = x.ND; T.NDP = x.NDP;
     T.TILE = x.TILE; T.tileLog = x.tileLog;
     fx_copy_const(conv);
+    {
+        std::vector<fast::PrimeC> pc(128);
+        std::memset(pc.data(), 0, pc.size() * sizeof(fast::PrimeC));
+        for (unsigned i = 0; i < R; ++i) {
+            fast::PrimeC& c = pc[i];
+            c.p = vp[i]; c.pinv = vpinv[i]; c.r32 = vr32[i]; c.kadd = vkadd[i];
+            c.invP = vinvP[i]; c.invPs = vinvPs[i]; c.nr = vnr[i]; c.nrs = vnrs[i]; c.rcp = vrcp[i];
+            const u32* pw = psi + (size_t)i * N;
+            const u32* pws = psis + (size_t)i * N;
+            for (int q = 0; q < 7; ++q) { c.tw[q] = pw[1 + q]; c.tw[7 + q] = pws[1 + q]; }
+            // inverse radix-8 twiddles: stage s, sub-group c -> psi[2^(s+1) - 1 - c]
+            for (int s2 = 0; s2 < 3; ++s2)
+                for (int c2 = 0; c2 < (1 << s2); ++c2) {
+                    const int idx = (2 << s2) - 1 - c2, slot = (1 << s2) - 1 + c2;
+                    c.twi[slot] = pw[idx]; c.twi[7 + slot] = pws[idx];
+                }
+        }
+        fx_copy_prime(pc);
+    }
 
     const size_t resw = (size_t)x.Emax * R * N;
     x.ra = (u32*)dmalloc(resw * sizeof(u32));
@@ -1698,6 +1825,65 @@ void fast_build(State* s, const Big& q, unsigned W) {
 #endif
     x.built = true;
 }
+
+
+// ops per clock per SM for each instruction class, measured at init (non-emulated)
+struct BenchResult { double imadwide = 0, imad32 = 0, iadd = 0, ffma = 0, sm_mhz = 0, dram_gbps = 0; int sms = 0; };
+#ifdef FHERMA_CPU_EMU
+BenchResult fx_bench() { return BenchResult(); }
+#else
+template <int MODE>
+double bench_mode(int sms, unsigned long long* d_out, double& mhz) {
+    const unsigned iters = 20000;
+    fast::k_bench<MODE><<<sms, 1024>>>(d_out, iters, 12345u);          // warm up
+    ck(cudaDeviceSynchronize(), "bench warm-up");
+    cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+    cudaEventRecord(a);
+    fast::k_bench<MODE><<<sms, 1024>>>(d_out, iters, 777u);
+    cudaEventRecord(b);
+    ck(cudaEventSynchronize(b), "bench");
+    float ms = 0; cudaEventElapsedTime(&ms, a, b);
+    cudaEventDestroy(a); cudaEventDestroy(b);
+    std::vector<unsigned long long> h(2 * (size_t)sms);
+    ck(cudaMemcpy(h.data(), d_out, h.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost), "bench read");
+    double cyc = 0;
+    for (int i = 0; i < sms; ++i) cyc += (double)h[2 * (size_t)i];
+    cyc /= sms;
+    mhz = cyc / (ms * 1e3);                       // cycles per microsecond == MHz
+    return (1024.0 * iters * 8.0) / cyc;          // ops per clock per SM
+}
+BenchResult fx_bench() {
+    BenchResult r;
+    int dev = 0; cudaGetDevice(&dev);
+    cudaDeviceProp pr; cudaGetDeviceProperties(&pr, dev);
+    r.sms = pr.multiProcessorCount;
+    unsigned long long* d_out = nullptr;
+    ck(cudaMalloc(&d_out, 2 * (size_t)r.sms * sizeof(unsigned long long)), "bench alloc");
+    double mhz = 0;
+    r.imadwide = bench_mode<0>(r.sms, d_out, mhz); r.sm_mhz = mhz;
+    r.imad32 = bench_mode<1>(r.sms, d_out, mhz);
+    r.iadd = bench_mode<2>(r.sms, d_out, mhz);
+    r.ffma = bench_mode<3>(r.sms, d_out, mhz);
+    cudaFree(d_out);
+    // device memory copy bandwidth
+    const size_t bytes = (size_t)512 << 20;
+    void *p = nullptr, *q = nullptr;
+    if (cudaMalloc(&p, bytes) == cudaSuccess && cudaMalloc(&q, bytes) == cudaSuccess) {
+        cudaMemcpy(q, p, bytes, cudaMemcpyDeviceToDevice);
+        cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+        cudaEventRecord(a);
+        for (int k = 0; k < 4; ++k) cudaMemcpy(q, p, bytes, cudaMemcpyDeviceToDevice);
+        cudaEventRecord(b); cudaEventSynchronize(b);
+        float ms = 0; cudaEventElapsedTime(&ms, a, b);
+        r.dram_gbps = 2.0 * 4.0 * (double)bytes / (ms * 1e-3) / 1e9;   // read + write
+        cudaEventDestroy(a); cudaEventDestroy(b);
+    }
+    if (p) cudaFree(p);
+    if (q) cudaFree(q);
+    cudaGetLastError();
+    return r;
+}
+#endif
 
 // ------------------------------------------------------------------ launchers
 void fx_launch_k1(const FastCtx& x, const u32* a, const u32* b, size_t elem0, unsigned E) {
@@ -2149,6 +2335,14 @@ void* fherma_init(const fherma::Point& pt) {
     // The fast pipeline is only used if it reproduces the verified one exactly.
     if (fast_supported(N, L, pt.W)) {
         try {
+            {
+                BenchResult br = fx_bench();
+                FastCtx& f = s->fx;
+                f.b_imadwide = br.imadwide; f.b_imad32 = br.imad32; f.b_iadd = br.iadd; f.b_ffma = br.ffma;
+                f.b_mhz = br.sm_mhz; f.b_dram = br.dram_gbps; f.b_sms = br.sms;
+                fprintf(stderr, "[polymul] device: %d SMs @ %.0f MHz; ops/clk/SM: imad.wide=%.1f imad32=%.1f iadd3=%.1f ffma=%.1f; dram copy %.0f GB/s\n",
+                        br.sms, br.sm_mhz, br.imadwide, br.imad32, br.iadd, br.ffma, br.dram_gbps);
+            }
             fast_build(s, q, pt.W);
             fast_tune(s, pt.W, std::max<unsigned>(1, pt.B));
         } catch (const std::exception& ex) {
@@ -2256,6 +2450,13 @@ std::vector<std::pair<std::string, double>> fherma_metrics(void* state) {
     const FastCtx& x = s->fx;
     std::vector<std::pair<std::string, double>> m;
     m.emplace_back("fast_path", x.ok ? 1.0 : 0.0);
+    m.emplace_back("dev_sms", (double)x.b_sms);
+    m.emplace_back("dev_sm_mhz", x.b_mhz);
+    m.emplace_back("ops_clk_sm_imad_wide", x.b_imadwide);
+    m.emplace_back("ops_clk_sm_imad32", x.b_imad32);
+    m.emplace_back("ops_clk_sm_iadd3", x.b_iadd);
+    m.emplace_back("ops_clk_sm_ffma", x.b_ffma);
+    m.emplace_back("dev_dram_copy_gbps", x.b_dram);
     m.emplace_back("rns_primes", (double)x.R);
     m.emplace_back("elems_per_launch", (double)x.E);
     m.emplace_back("k4_fused", x.fuse4 ? 1.0 : 0.0);
