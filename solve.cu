@@ -1872,6 +1872,8 @@ void* fherma_init(const fherma::Point& pt) {
         s->fx.note = "shape not supported by the fast path";
     }
     if (!s->fx.ok) fprintf(stderr, "[polymul] fast path off: %s\n", s->fx.note.c_str());
+    else fprintf(stderr, "[polymul] fast path on: R=%u E=%u k2_threads=%u  ms/elem: k1=%.3f k2=%.3f k4a=%.3f k4b=%.3f total=%.3f (old pipeline %.3f)\n",
+                 s->fx.R, s->fx.E, s->fx.nt2, s->fx.ms_k1, s->fx.ms_k2, s->fx.ms_k4a, s->fx.ms_k4b, s->fx.ms_total, s->fx.ms_old);
     return s;
 }
 
