@@ -465,7 +465,10 @@ u32 mod_big_small(const Big& a, u32 p) {   // a mod p
 struct State {
     unsigned N = 0, L = 0, R = 0, C = 0, LM = 0;
     Tables T{};
-    u32 *d_a = nullptr, *d_b = nullptr, *d_c = nullptr;   // raw chunks
+    u32 *d_a = nullptr, *d_b = nullptr, *d_c = nullptr;   // raw, whole batch
+    size_t cap = 0;          // capacity of d_a/d_b/d_c, in words
+    size_t words = 0;        // words loaded for the current case
+    bool external = false;   // inputs were loaded by fherma_h2d
     u32 *d_ra = nullptr, *d_rb = nullptr;                 // residues
     std::vector<void*> owned;                             // table buffers
 };
@@ -476,6 +479,7 @@ void dfree(void* p) { std::free(p); }
 void h2d(void* d, const void* h, size_t n) { std::memcpy(d, h, n); }
 void d2h(void* h, const void* d, size_t n) { std::memcpy(h, d, n); }
 void sync_check(const char*) {}
+void dsync() {}
 #else
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess)
@@ -490,6 +494,7 @@ void dfree(void* p) { if (p) cudaFree(p); }
 void h2d(void* d, const void* h, size_t n) { ck(cudaMemcpy(d, h, n, cudaMemcpyHostToDevice), "H2D"); }
 void d2h(void* h, const void* d, size_t n) { ck(cudaMemcpy(h, d, n, cudaMemcpyDeviceToHost), "D2H"); }
 void sync_check(const char* what) { ck(cudaGetLastError(), what); }
+void dsync() { ck(cudaDeviceSynchronize(), "device sync"); }
 #endif
 
 template <class T>
@@ -724,35 +729,55 @@ void* fherma_init(const fherma::Point& pt) {
     T.qv = upload(s, std::vector<u32>(q.begin(), q.end()));
     T.mu = upload(s, mu);
 
-    const size_t raw = (size_t)s->C * N * L * sizeof(u32);
     const size_t res = (size_t)s->C * R * N * sizeof(u32);
-    s->d_a = (u32*)dmalloc(raw);
-    s->d_b = (u32*)dmalloc(raw);
-    s->d_c = (u32*)dmalloc(raw);
     s->d_ra = (u32*)dmalloc(res);
     s->d_rb = (u32*)dmalloc(res);
     return s;
 }
 
+// Put the whole batch on the device. Called by fherma_h2d (not measured), or by
+// fherma_run itself when a harness does not call fherma_h2d.
+static void load_inputs(State* s, const fherma::Inputs& in) {
+    const size_t per = (size_t)s->N * s->L;
+    const size_t words = in.a.data.size();
+    if (words == 0 || words % per != 0 || in.b.data.size() != words)
+        throw std::runtime_error("unexpected input size");
+    if (words > s->cap) {
+        dfree(s->d_a); dfree(s->d_b); dfree(s->d_c);
+        s->d_a = s->d_b = s->d_c = nullptr;
+        s->cap = 0;
+        s->d_a = (u32*)dmalloc(words * sizeof(u32));
+        s->d_b = (u32*)dmalloc(words * sizeof(u32));
+        s->d_c = (u32*)dmalloc(words * sizeof(u32));
+        s->cap = words;
+    }
+    h2d(s->d_a, in.a.data.data(), words * sizeof(u32));
+    h2d(s->d_b, in.b.data.data(), words * sizeof(u32));
+    s->words = words;
+}
+
+void fherma_h2d(void* state, const fherma::Inputs& in) {
+    State* s = static_cast<State*>(state);
+    load_inputs(s, in);
+    s->external = true;
+}
+
+// The answer stays on the device; fherma_d2h brings it back.
 fherma::Outputs fherma_run(void* state, const fherma::Inputs& in) {
     State* s = static_cast<State*>(state);
+    const bool inline_io = !s->external;
+    if (inline_io) load_inputs(s, in);
+    s->external = false;   // must be set again by the next fherma_h2d
     const size_t per = (size_t)s->N * s->L;
-    const size_t total_words = in.a.data.size();
-    if (total_words == 0 || total_words % per != 0 || in.b.data.size() != total_words)
-        throw std::runtime_error("unexpected input size");
-    const size_t B = total_words / per;
-
-    fherma::Outputs out;
-    out.c.shape = in.a.shape;
-    out.c.data.resize(total_words);
+    const size_t B = s->words / per;
 
     for (size_t start = 0; start < B; start += s->C) {
         const size_t cnt = std::min<size_t>(s->C, B - start);
-        const size_t words = cnt * per;
-        h2d(s->d_a, in.a.data.data() + start * per, words * sizeof(u32));
-        h2d(s->d_b, in.b.data.data() + start * per, words * sizeof(u32));
-        residues(*s, s->d_a, s->d_ra, cnt);
-        residues(*s, s->d_b, s->d_rb, cnt);
+        const u32* ga = s->d_a + start * per;
+        const u32* gb = s->d_b + start * per;
+        u32* gc = s->d_c + start * per;
+        residues(*s, ga, s->d_ra, cnt);
+        residues(*s, gb, s->d_rb, cnt);
         const size_t nvec = cnt * s->R;
         ntt_forward(*s, s->d_ra, nvec);
         ntt_forward(*s, s->d_rb, nvec);
@@ -766,14 +791,30 @@ fherma::Outputs fherma_run(void* state, const fherma::Inputs& in) {
         ntt_inverse(*s, s->d_ra, nvec);
         const size_t coeffs = cnt * s->N;
 #ifdef FHERMA_CPU_EMU
-        for (size_t g = 0; g < coeffs; ++g) recon_one(g, s->d_ra, s->d_c, s->T, s->N, s->R, s->L);
+        for (size_t g = 0; g < coeffs; ++g) recon_one(g, s->d_ra, gc, s->T, s->N, s->R, s->L);
 #else
-        k_recon<<<(unsigned)((coeffs + 127) / 128), 128>>>(s->d_ra, s->d_c, s->T, s->N, s->R, s->L, coeffs);
+        k_recon<<<(unsigned)((coeffs + 127) / 128), 128>>>(s->d_ra, gc, s->T, s->N, s->R, s->L, coeffs);
         sync_check("reconstruction");
 #endif
-        d2h(out.c.data.data() + start * per, s->d_c, words * sizeof(u32));
+    }
+    dsync();   // the timer must not stop before the kernels have finished
+
+    fherma::Outputs out;
+    out.c.shape = in.a.shape;
+    if (inline_io) {   // no fherma_h2d/d2h in play: return the data right here
+        out.c.data.resize(s->words);
+        d2h(out.c.data.data(), s->d_c, s->words * sizeof(u32));
     }
     return out;
+}
+
+fherma::Outputs fherma_d2h(void* state, fherma::Outputs answer) {
+    State* s = static_cast<State*>(state);
+    if (answer.c.data.size() != s->words) {
+        answer.c.data.resize(s->words);
+        d2h(answer.c.data.data(), s->d_c, s->words * sizeof(u32));
+    }
+    return answer;
 }
 
 void fherma_free(void* state) {
