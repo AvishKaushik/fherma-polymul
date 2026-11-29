@@ -20,6 +20,7 @@
 #include "fherma.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -29,10 +30,73 @@
 #include <vector>
 
 #ifdef FHERMA_CPU_EMU
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #define HD
+#define DEV inline
+// ---------------------------------------------------------------------------
+// A small CUDA emulation: every CUDA thread is a real CPU thread, a block shares
+// one dynamic shared-memory arena and __syncthreads() is a real barrier. The
+// kernels below are compiled unchanged for the GPU and for this emulator, so
+// the CPU tests exercise the same indexing, shared-memory use and barriers.
+namespace emu {
+struct dim3 {
+    unsigned x, y, z;
+    dim3(unsigned x_ = 1, unsigned y_ = 1, unsigned z_ = 1) : x(x_), y(y_), z(z_) {}
+};
+struct Block {
+    dim3 bid, bdim, gdim;
+    std::vector<unsigned char> smem;
+    std::mutex m;
+    std::condition_variable cv;
+    unsigned n = 0, arrived = 0, gen = 0;
+    void sync() {
+        std::unique_lock<std::mutex> lk(m);
+        const unsigned g = gen;
+        if (++arrived == n) { arrived = 0; ++gen; cv.notify_all(); }
+        else cv.wait(lk, [&] { return gen != g; });
+    }
+};
+inline thread_local Block* blk = nullptr;
+inline thread_local dim3 tidx;
+inline void launch(dim3 grid, dim3 block, size_t smem, const std::function<void()>& body) {
+    for (unsigned z = 0; z < grid.z; ++z)
+        for (unsigned y = 0; y < grid.y; ++y)
+            for (unsigned x = 0; x < grid.x; ++x) {
+                Block b;
+                b.bid = dim3(x, y, z); b.bdim = block; b.gdim = grid;
+                b.n = block.x * block.y * block.z;
+                b.smem.assign(smem + 64, 0);
+                std::vector<std::thread> th;
+                for (unsigned t = 0; t < b.n; ++t)
+                    th.emplace_back([&, t] {
+                        blk = &b;
+                        tidx = dim3(t % block.x, (t / block.x) % block.y, t / (block.x * block.y));
+                        body();
+                    });
+                for (auto& h : th) h.join();
+            }
+}
+}  // namespace emu
+using emu::dim3;
+#define threadIdx (emu::tidx)
+#define blockIdx (emu::blk->bid)
+#define blockDim (emu::blk->bdim)
+#define gridDim (emu::blk->gdim)
+#define __syncthreads() emu::blk->sync()
+#define __global__
+#define __constant__ static
+#define __launch_bounds__(...)
+#define __ldg(p) (*(p))
+#define DYN_SMEM(type, name) type* name = reinterpret_cast<type*>(emu::blk->smem.data())
 #else
 #include <cuda_runtime.h>
 #define HD __host__ __device__
+#define DEV __device__ __forceinline__
+#define DYN_SMEM(type, name)                                                   \
+    extern __shared__ __align__(16) unsigned char fh_smem_raw[];               \
+    type* name = reinterpret_cast<type*>(fh_smem_raw)
 #endif
 
 typedef uint32_t u32;
@@ -356,6 +420,538 @@ __global__ void k_recon(const u32* res, u32* out, Tables T, unsigned N,
 }
 #endif
 
+// ====================================================== FAST PATH (device side)
+// Pipeline per group of E batch elements (R = number of 30-bit NTT primes):
+//   K1  limbs -> residues (28-bit-digit dot products with per-prime constants,
+//       64-bit accumulation) fused with the first 3 forward NTT stages, which
+//       are a radix-8 butterfly network held in registers
+//   K2  one block per (prime, tile): the remaining forward stages of a AND b in
+//       shared memory, pointwise product, and the inverse stages of the tile
+//   K4a first 3 inverse stages (radix 8), then y_i = r_i * (P/p_i)^-1 mod p_i
+//       and the floating-point estimate v = floor(sum y_i / p_i)
+//   K4b CRT as an integer matrix product  sum_i y_i * ((P/p_i) mod q)  in 27-bit
+//       digits with 64-bit accumulators, carry propagation, Barrett reduction
+namespace fast {
+
+constexpr unsigned kRmax = 124;     // most RNS primes supported
+constexpr unsigned kDigW = 28;      // input digit width (K1)
+constexpr unsigned kOutW = 27;      // CRT digit width (K4b)
+constexpr unsigned kTd = 10;        // output digits per thread in K4b
+constexpr unsigned kNW1 = 15;       // warps per K1 block
+constexpr unsigned kPR = 60;        // primes per shared-memory round in K4b
+constexpr unsigned kLstage = 64;    // limbs per coefficient staged by K1
+
+struct FT {                          // tables, passed to kernels by value
+    const u32 *p, *pinv, *r32, *kadd, *invP, *invPs, *nr, *nrs;
+    const float* rcp;
+    const u32 *psi, *psis, *ipsi, *ipsis;   // [R][N]
+    const u32 *mtab, *pneg;                 // CRT digits  [R][NDP], [NDP]
+    const u32 *qv, *mu;
+    unsigned N, R, L, D, ND, NDP, TILE, tileLog;
+};
+
+__constant__ u32 c_conv[128 * 64];   // [prime][digit] = 2^(28 d + 32) mod p
+
+HD inline u32 funnel_r(u32 lo, u32 hi, unsigned s) {
+    return (u32)((((u64)hi << 32) | lo) >> (s & 31));
+}
+HD inline u32 cond_sub(u32 x, u32 m) { return x >= m ? x - m : x; }
+// x*w mod p up to a multiple of p, in [0, 2p), for ANY 32-bit x; w' = floor(w 2^32 / p)
+HD inline u32 shoup_lazy(u32 y, u32 w, u32 ws, u32 p) { return y * w - mulhi32(y, ws) * p; }
+
+// Cooley-Tukey butterfly, lazy: x, y in [0, 4p) -> [0, 4p)   (p < 2^30)
+HD inline void bf_ct(u32& x, u32& y, u32 w, u32 ws, u32 p, u32 p2) {
+    const u32 xr = cond_sub(x, p2);
+    const u32 t = shoup_lazy(y, w, ws, p);
+    x = xr + t;
+    y = xr - t + p2;
+}
+// Gentleman-Sande butterfly, lazy: x, y in [0, 2p) -> [0, 2p)
+HD inline void bf_gs(u32& x, u32& y, u32 w, u32 ws, u32 p, u32 p2) {
+    const u32 s = cond_sub(x + y, p2);
+    const u32 d = x - y + p2;
+    x = s;
+    y = shoup_lazy(d, w, ws, p);
+}
+// A radix-2^K network on x[0 .. 2^K); stage s uses 2^s twiddles w[2^s - 1 + c].
+template <int K>
+HD inline void net_fwd(u32* x, const u32* w, const u32* ws, u32 p, u32 p2) {
+#pragma unroll
+    for (int s = 0; s < K; ++s) {
+        const int half = 1 << (K - 1 - s);
+#pragma unroll
+        for (int jl = 0; jl < (1 << K); ++jl) {
+            if (jl & half) continue;
+            const int c = jl >> (K - s);
+            bf_ct(x[jl], x[jl + half], w[(1 << s) - 1 + c], ws[(1 << s) - 1 + c], p, p2);
+        }
+    }
+}
+template <int K>
+HD inline void net_inv(u32* x, const u32* w, const u32* ws, u32 p, u32 p2) {
+#pragma unroll
+    for (int s = K - 1; s >= 0; --s) {
+        const int half = 1 << (K - 1 - s);
+#pragma unroll
+        for (int jl = 0; jl < (1 << K); ++jl) {
+            if (jl & half) continue;
+            const int c = jl >> (K - s);
+            bf_gs(x[jl], x[jl + half], w[(1 << s) - 1 + c], ws[(1 << s) - 1 + c], p, p2);
+        }
+    }
+}
+
+// 64-bit accumulator (value * 2^32 mod p after the constants' 2^32 factor) -> [0, p)
+HD inline u32 reduce_acc(u64 acc, u32 p, u32 pinv, u32 r32) {
+    const u32 lo = (u32)acc, hi = (u32)(acc >> 32);
+    const u64 r1 = (u64)hi * r32 + lo;               // < 2^62 + 2^32, == acc mod p
+    const u32 m = (u32)r1 * pinv;
+    const u32 h = (u32)(r1 >> 32), mh = mulhi32(m, p);
+    u32 t = h - mh;                                   // r1 * 2^-32 mod p, in (-p, 2^30]
+    if (h < mh) t += p;
+    return cond_sub(t, p);
+}
+// a, b in [0, 4p):  a*b*N^-1 mod p, in [0, p)
+HD inline u32 pw_mul(u32 a, u32 b, u32 p, u32 pinv, u32 nr, u32 nrs) {
+    const u64 t = (u64)a * b;
+    const u32 m = (u32)t * pinv;
+    const u32 h = (u32)(t >> 32), mh = mulhi32(m, p);
+    u32 r = h - mh;
+    if (h < mh) r += p;
+    return cond_sub(shoup_lazy(r, nr, nrs, p), p);
+}
+
+// Barrett reduction of t (L+3 limbs) modulo q, result r[0..L).
+HD inline void barrett_tail(const u32* t, unsigned L, const u32* qv, const u32* mu, u32* out) {
+    const unsigned k = L;
+    u32 q1[3];
+    for (unsigned j = 0; j < 3; ++j) q1[j] = t[k - 1 + j];
+    u32 q2[kMaxL + 8];
+    for (unsigned j = 0; j < k + 4; ++j) q2[j] = 0;
+    for (unsigned a = 0; a < 3; ++a) {
+        u64 carry = 0;
+        for (unsigned b = 0; b <= k; ++b) {
+            u64 cur = (u64)q1[a] * mu[b] + q2[a + b] + carry;
+            q2[a + b] = (u32)cur;
+            carry = cur >> 32;
+        }
+        q2[a + k + 1] = (u32)((u64)q2[a + k + 1] + carry);
+    }
+    u32 q3[3];
+    for (unsigned j = 0; j < 3; ++j) q3[j] = q2[k + 1 + j];
+    u32 r2[kMaxL + 2];
+    for (unsigned j = 0; j <= k; ++j) r2[j] = 0;
+    for (unsigned a = 0; a < 3; ++a) {
+        u64 carry = 0;
+        for (unsigned b = 0; b < k && a + b <= k; ++b) {
+            u64 cur = (u64)q3[a] * qv[b] + r2[a + b] + carry;
+            r2[a + b] = (u32)cur;
+            carry = cur >> 32;
+        }
+        if (a + k <= k) r2[a + k] = (u32)((u64)r2[a + k] + carry);
+    }
+    u32 r[kMaxL + 2];
+    {
+        u64 borrow = 0;
+        for (unsigned j = 0; j <= k; ++j) {
+            u64 cur = (u64)t[j] - r2[j] - borrow;
+            r[j] = (u32)cur;
+            borrow = (cur >> 63) & 1;
+        }
+    }
+    for (int rep = 0; rep < 4; ++rep) {
+        bool ge = true;
+        if (r[k] == 0) {
+            for (int j = (int)k - 1; j >= 0; --j) {
+                if (r[j] != qv[j]) { ge = r[j] > qv[j]; break; }
+            }
+        }
+        if (!ge) break;
+        u64 borrow = 0;
+        for (unsigned j = 0; j <= k; ++j) {
+            u64 sub = (j < k ? (u64)qv[j] : 0) + borrow;
+            u64 cur = (u64)r[j] - sub;
+            r[j] = (u32)cur;
+            borrow = (cur >> 63) & 1;
+        }
+    }
+    for (unsigned j = 0; j < L; ++j) out[j] = r[j];
+}
+
+// ---------------------------------------------------------------------- K1
+// grid (TILE/32, E, 2), block kNW1*32.  A block converts 32 "groups"; group k is
+// the 8 coefficients k + j*TILE (j = 0..7), the inputs of the first 3 NTT stages.
+__global__ void __launch_bounds__(kNW1 * 32, 1)
+k1_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
+           u32* __restrict__ ra, u32* __restrict__ rb, FT T, size_t elem0) {
+    DYN_SMEM(u32, sm);
+    const unsigned N = T.N, L = T.L, R = T.R, D = T.D, TILE = T.TILE;
+    const unsigned tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    const unsigned nthreads = kNW1 * 32;
+    const unsigned k0 = blockIdx.x * 32;
+    const size_t e = blockIdx.y;
+    const bool opb = blockIdx.z != 0;
+    const u32* limbs = (opb ? lb : la) + (elem0 + e) * (size_t)N * L;
+    u32* res = (opb ? rb : ra) + e * (size_t)R * N;
+    u32* raw = sm;                       // 32 * L staged limbs
+    u32* dig = sm + 32 * kLstage;        // [8][D][32] 28-bit digits
+
+    for (unsigned j = 0; j < 8; ++j) {
+        const u32* src = limbs + (size_t)(k0 + j * TILE) * L;
+        for (unsigned idx = tid; idx < 32 * L; idx += nthreads) raw[idx] = src[idx];
+        __syncthreads();
+        for (unsigned item = tid; item < 32 * D; item += nthreads) {
+            const unsigned c = item & 31, d = item >> 5;
+            const unsigned bit = d * kDigW, a = bit >> 5, sft = bit & 31;
+            const u32 lo = raw[c * L + a];
+            const u32 hi = (a + 1 < L) ? raw[c * L + a + 1] : 0u;
+            dig[(j * D + d) * 32 + c] = funnel_r(lo, hi, sft) & ((1u << kDigW) - 1);
+        }
+        __syncthreads();
+    }
+
+    const unsigned nq = (R + 3) >> 2;
+    for (unsigned qd = wid; qd < nq; qd += kNW1) {
+        u64 acc[8][4];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int pp = 0; pp < 4; ++pp) acc[j][pp] = 0;
+        for (unsigned d = 0; d < D; ++d) {
+            u32 x[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) x[j] = dig[(j * D + d) * 32 + lane];
+            u32 cs[4];
+#pragma unroll
+            for (int pp = 0; pp < 4; ++pp) cs[pp] = c_conv[(qd * 4 + pp) * 64 + d];
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+#pragma unroll
+                for (int pp = 0; pp < 4; ++pp) acc[j][pp] += (u64)x[j] * cs[pp];
+        }
+#pragma unroll
+        for (int pp = 0; pp < 4; ++pp) {
+            const unsigned prime = qd * 4 + pp;
+            if (prime >= R) continue;
+            const u32 p = T.p[prime], pinv = T.pinv[prime], r32 = T.r32[prime];
+            u32 r[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) r[j] = reduce_acc(acc[j][pp], p, pinv, r32);
+            u32 w[7], ws[7];
+            const u32* tp = T.psi + (size_t)prime * N + 1;
+            const u32* tps = T.psis + (size_t)prime * N + 1;
+#pragma unroll
+            for (int i = 0; i < 7; ++i) { w[i] = __ldg(tp + i); ws[i] = __ldg(tps + i); }
+            net_fwd<3>(r, w, ws, p, 2 * p);
+            u32* o = res + (size_t)prime * N + k0 + lane;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) o[(size_t)j * TILE] = r[j];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------- K2
+HD inline unsigned padi(unsigned x) { return x + (x >> 3); }
+HD inline unsigned pass_k(unsigned pi, unsigned n8, unsigned r, unsigned npass) {
+    return pi < n8 ? 3u : (pi == npass - 1 ? 3u : r);
+}
+
+template <int K>
+DEV void tw_load(u32* w, u32* ws, const u32* tbl, const u32* tbls, unsigned q0) {
+#pragma unroll
+    for (int s = 0; s < K; ++s)
+#pragma unroll
+        for (int c = 0; c < (1 << s); ++c) {
+            const unsigned idx = (q0 << s) + c;
+            w[(1 << s) - 1 + c] = __ldg(tbl + idx);
+            ws[(1 << s) - 1 + c] = __ldg(tbls + idx);
+        }
+}
+
+struct K2Ctx {
+    unsigned N, TILE, S, tau, NT, tid;
+    u32 *sA, *sB, *gA, *gB;
+    const u32 *psi, *psis, *ipsi, *ipsis;
+    u32 p, p2, pinv, nr, nrs;
+};
+
+// Unit w of a pass with half-span 2^lt and radix 2^K: elements base + j<<dsh.
+template <int K>
+DEV void unit_geo(const K2Ctx& c, unsigned lt, unsigned w, unsigned& base, unsigned& dsh, unsigned& q0) {
+    dsh = lt - (K - 1);
+    const unsigned g = w >> dsh, u = w & ((1u << dsh) - 1);
+    base = (g << (lt + 1)) + u;
+    q0 = (c.N >> (lt + 1)) + ((c.tau * c.TILE) >> (lt + 1)) + g;
+}
+
+// Forward pass.  from_g: read straight from global; else from shared memory.
+// Result goes to shared memory.
+template <int K>
+DEV void fwd_pass(const K2Ctx& c, unsigned lt, bool from_g) {
+    const unsigned U = c.TILE >> K;
+    for (unsigned w = c.tid; w < U; w += c.NT) {
+        unsigned base, dsh, q0;
+        unit_geo<K>(c, lt, w, base, dsh, q0);
+        u32 xa[1 << K], xb[1 << K];
+#pragma unroll
+        for (int j = 0; j < (1 << K); ++j) {
+            const unsigned pos = base + ((unsigned)j << dsh);
+            xa[j] = from_g ? c.gA[pos] : c.sA[padi(pos)];
+            xb[j] = from_g ? c.gB[pos] : c.sB[padi(pos)];
+        }
+        u32 tw[(1 << K)], tws[(1 << K)];
+        tw_load<K>(tw, tws, c.psi, c.psis, q0);
+        net_fwd<K>(xa, tw, tws, c.p, c.p2);
+        net_fwd<K>(xb, tw, tws, c.p, c.p2);
+#pragma unroll
+        for (int j = 0; j < (1 << K); ++j) {
+            const unsigned pos = base + ((unsigned)j << dsh);
+            c.sA[padi(pos)] = xa[j];
+            c.sB[padi(pos)] = xb[j];
+        }
+    }
+}
+// Last forward pass + pointwise product + first inverse pass, all in registers.
+// from_g: this is also the first pass; to_g: it is also the last inverse pass.
+DEV void turn_pass(const K2Ctx& c, unsigned lt, bool from_g, bool to_g) {
+    constexpr int K = 3;
+    const unsigned U = c.TILE >> K;
+    for (unsigned w = c.tid; w < U; w += c.NT) {
+        unsigned base, dsh, q0;
+        unit_geo<K>(c, lt, w, base, dsh, q0);
+        u32 xa[1 << K], xb[1 << K];
+#pragma unroll
+        for (int j = 0; j < (1 << K); ++j) {
+            const unsigned pos = base + ((unsigned)j << dsh);
+            xa[j] = from_g ? c.gA[pos] : c.sA[padi(pos)];
+            xb[j] = from_g ? c.gB[pos] : c.sB[padi(pos)];
+        }
+        u32 tw[(1 << K)], tws[(1 << K)];
+        tw_load<K>(tw, tws, c.psi, c.psis, q0);
+        net_fwd<K>(xa, tw, tws, c.p, c.p2);
+        net_fwd<K>(xb, tw, tws, c.p, c.p2);
+#pragma unroll
+        for (int j = 0; j < (1 << K); ++j) xa[j] = pw_mul(xa[j], xb[j], c.p, c.pinv, c.nr, c.nrs);
+        tw_load<K>(tw, tws, c.ipsi, c.ipsis, q0);
+        net_inv<K>(xa, tw, tws, c.p, c.p2);
+#pragma unroll
+        for (int j = 0; j < (1 << K); ++j) {
+            const unsigned pos = base + ((unsigned)j << dsh);
+            if (to_g) c.gA[pos] = xa[j]; else c.sA[padi(pos)] = xa[j];
+        }
+    }
+}
+template <int K>
+DEV void inv_pass(const K2Ctx& c, unsigned lt, bool to_g) {
+    const unsigned U = c.TILE >> K;
+    for (unsigned w = c.tid; w < U; w += c.NT) {
+        unsigned base, dsh, q0;
+        unit_geo<K>(c, lt, w, base, dsh, q0);
+        u32 xa[1 << K];
+#pragma unroll
+        for (int j = 0; j < (1 << K); ++j) xa[j] = c.sA[padi(base + ((unsigned)j << dsh))];
+        u32 tw[(1 << K)], tws[(1 << K)];
+        tw_load<K>(tw, tws, c.ipsi, c.ipsis, q0);
+        net_inv<K>(xa, tw, tws, c.p, c.p2);
+#pragma unroll
+        for (int j = 0; j < (1 << K); ++j) {
+            const unsigned pos = base + ((unsigned)j << dsh);
+            if (to_g) c.gA[pos] = xa[j]; else c.sA[padi(pos)] = xa[j];
+        }
+    }
+}
+
+// grid (E, N/TILE, R), block NT.  In place: the tile of a becomes the product.
+__global__ void __launch_bounds__(512, 1)
+k2_ntt(u32* __restrict__ ra, u32* __restrict__ rb, FT T) {
+    DYN_SMEM(u32, sm);
+    K2Ctx c;
+    c.N = T.N; c.TILE = T.TILE; c.S = T.tileLog; c.NT = blockDim.x; c.tid = threadIdx.x;
+    c.tau = blockIdx.y;
+    const unsigned prime = blockIdx.z;
+    const size_t gbase = ((size_t)blockIdx.x * T.R + prime) * T.N + (size_t)c.tau * c.TILE;
+    c.gA = ra + gbase; c.gB = rb + gbase;
+    const unsigned pstride = c.TILE + (c.TILE >> 3) + 8;
+    c.sA = sm; c.sB = sm + pstride;
+    c.p = T.p[prime]; c.p2 = 2 * c.p; c.pinv = T.pinv[prime];
+    c.nr = T.nr[prime]; c.nrs = T.nrs[prime];
+    const size_t tb = (size_t)prime * T.N;
+    c.psi = T.psi + tb; c.psis = T.psis + tb; c.ipsi = T.ipsi + tb; c.ipsis = T.ipsis + tb;
+
+    const unsigned rem = c.S - 3, n8 = rem / 3, r = rem % 3;
+    const unsigned npass = n8 + (r ? 1u : 0u) + 1u;
+    unsigned lt = c.S - 1;                 // log2 of the first stage's half-span
+    // forward passes before the turn
+    for (unsigned pi = 0; pi + 1 < npass; ++pi) {
+        const unsigned k = pass_k(pi, n8, r, npass);
+        if (k == 3) fwd_pass<3>(c, lt, pi == 0);
+        else if (k == 2) fwd_pass<2>(c, lt, pi == 0);
+        else fwd_pass<1>(c, lt, pi == 0);
+        lt -= k;
+        __syncthreads();
+    }
+    turn_pass(c, lt, npass == 1, npass == 1);
+    // inverse passes after the turn, last (largest span) pass writes to global
+    for (unsigned pi = npass - 1; pi-- > 0;) {
+        const unsigned k = pass_k(pi, n8, r, npass);
+        unsigned sumk = 0;
+        for (unsigned j = 0; j < pi; ++j) sumk += pass_k(j, n8, r, npass);
+        const unsigned ltp = c.S - 1 - sumk;
+        __syncthreads();
+        if (k == 3) inv_pass<3>(c, ltp, pi == 0);
+        else if (k == 2) inv_pass<2>(c, ltp, pi == 0);
+        else inv_pass<1>(c, ltp, pi == 0);
+    }
+}
+
+// ---------------------------------------------------------------------- K4a
+// grid (TILE/32, E), block 256.  In place over ra: residues -> y_i; also v.
+__global__ void __launch_bounds__(256, 2)
+k4a_inv(u32* __restrict__ ra, u32* __restrict__ vout, FT T) {
+    DYN_SMEM(float, part);                       // [8][256]
+    const unsigned N = T.N, R = T.R, TILE = T.TILE;
+    const unsigned tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    const unsigned k0 = blockIdx.x * 32, k = k0 + lane;
+    const size_t e = blockIdx.y;
+    u32* base = ra + e * (size_t)R * N;
+    float sf[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) sf[j] = 0.f;
+    for (unsigned i = wid; i < R; i += 8) {
+        const u32 p = T.p[i], p2 = 2 * p, kadd = T.kadd[i], ip = T.invP[i], ips = T.invPs[i];
+        const float rc = T.rcp[i];
+        u32* row = base + (size_t)i * N + k;
+        u32 x[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) x[j] = row[(size_t)j * TILE];
+        u32 w[7], ws[7];
+        const u32* tp = T.ipsi + (size_t)i * N + 1;
+        const u32* tps = T.ipsis + (size_t)i * N + 1;
+#pragma unroll
+        for (int q = 0; q < 7; ++q) { w[q] = __ldg(tp + q); ws[q] = __ldg(tps + q); }
+        net_inv<3>(x, w, ws, p, p2);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            u32 v = cond_sub(x[j], p);
+            v = cond_sub(v + kadd, p);
+            const u32 y = cond_sub(shoup_lazy(v, ip, ips, p), p);
+            row[(size_t)j * TILE] = y;
+            sf[j] = fmaf((float)y, rc, sf[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) part[wid * 256 + j * 32 + lane] = sf[j];
+    __syncthreads();
+    {
+        const unsigned cidx = tid, ln = cidx & 31, j = cidx >> 5;
+        float s = 0.f;
+        for (unsigned w2 = 0; w2 < 8; ++w2) s += part[w2 * 256 + cidx];
+        vout[e * (size_t)N + k0 + ln + (size_t)j * TILE] = (u32)floorf(s + 0.25f);
+    }
+}
+
+// ---------------------------------------------------------------------- K4b
+// grid (N/128, E), block 32*ceil(ND/kTd).  y: [E][R][N] (u32 < p), v: [E][N].
+__global__ void __launch_bounds__(256, 1)
+k4b_crt(const u32* __restrict__ y, const u32* __restrict__ vin, u32* __restrict__ out, FT T,
+        size_t elem0) {
+    DYN_SMEM(u32, sm);
+    const unsigned N = T.N, R = T.R, L = T.L, NDP = T.NDP;
+    const unsigned nDT = NDP / kTd;
+    const unsigned RS = NDP | 1u;                     // odd row stride
+    const unsigned tid = threadIdx.x, lane = tid & 31, dt = tid >> 5;
+    const unsigned c0 = blockIdx.x * 128;
+    const size_t e = blockIdx.y;
+    const unsigned nthreads = blockDim.x;
+    u32* Ys = sm;                                     // [kPR][128], later Ds
+    const unsigned ysz = kPR * 128, dsz = 128 * RS;
+    u32* Cs = sm + (ysz > dsz ? ysz : dsz);           // [nDT][128][2]
+    const u32* ybase = y + e * (size_t)R * N;
+
+    u64 acc[4][kTd];
+#pragma unroll
+    for (int cc = 0; cc < 4; ++cc)
+#pragma unroll
+        for (unsigned u = 0; u < kTd; ++u) acc[cc][u] = 0;
+
+    for (unsigned i0 = 0; i0 < R; i0 += kPR) {
+        const unsigned cnt = (R - i0 < kPR) ? (R - i0) : kPR;
+        for (unsigned idx = tid; idx < cnt * 128; idx += nthreads) {
+            const unsigned i = idx >> 7, cc = idx & 127;
+            Ys[idx] = ybase[(size_t)(i0 + i) * N + c0 + cc];
+        }
+        __syncthreads();
+        for (unsigned i = 0; i < cnt; ++i) {
+            u32 yv[4];
+#pragma unroll
+            for (int cc = 0; cc < 4; ++cc) yv[cc] = Ys[i * 128 + cc * 32 + lane];
+            const u32* mrow = T.mtab + (size_t)(i0 + i) * NDP + dt * kTd;
+            u32 m[kTd];
+#pragma unroll
+            for (unsigned u = 0; u < kTd; ++u) m[u] = __ldg(mrow + u);
+#pragma unroll
+            for (int cc = 0; cc < 4; ++cc)
+#pragma unroll
+                for (unsigned u = 0; u < kTd; ++u) acc[cc][u] += (u64)yv[cc] * m[u];
+        }
+        __syncthreads();
+    }
+    // add v * (q - P mod q), normalise this tile's digits locally
+    u32 dg[4][kTd];
+    u64 co[4];
+#pragma unroll
+    for (int cc = 0; cc < 4; ++cc) {
+        const u32 v = vin[e * (size_t)N + c0 + cc * 32 + lane];
+        u64 carry = 0;
+#pragma unroll
+        for (unsigned u = 0; u < kTd; ++u) {
+            const u64 t = acc[cc][u] + (u64)v * __ldg(T.pneg + dt * kTd + u) + carry;
+            dg[cc][u] = (u32)(t & ((1u << kOutW) - 1));
+            carry = t >> kOutW;
+        }
+        co[cc] = carry;
+    }
+    u32* Ds = sm;
+#pragma unroll
+    for (int cc = 0; cc < 4; ++cc) {
+        const unsigned c = cc * 32 + lane;
+#pragma unroll
+        for (unsigned u = 0; u < kTd; ++u) Ds[c * RS + dt * kTd + u] = dg[cc][u];
+        Cs[(dt * 128 + c) * 2] = (u32)co[cc];
+        Cs[(dt * 128 + c) * 2 + 1] = (u32)(co[cc] >> 32);
+    }
+    __syncthreads();
+    for (unsigned c = tid; c < 128; c += nthreads) {
+        u32 t[kMaxL + 6];
+        for (unsigned j = 0; j < kMaxL + 6; ++j) t[j] = 0;
+        u64 carry = 0, buf = 0;
+        unsigned nb = 0, nl = 0;
+        for (unsigned dt2 = 0; dt2 < nDT; ++dt2) {
+            for (unsigned u = 0; u < kTd; ++u) {
+                const u64 tt = (u64)Ds[c * RS + dt2 * kTd + u] + carry;
+                const u32 dgt = (u32)(tt & ((1u << kOutW) - 1));
+                carry = tt >> kOutW;
+                buf |= (u64)dgt << nb;
+                nb += kOutW;
+                if (nb >= 32) { t[nl++] = (u32)buf; buf >>= 32; nb -= 32; }
+            }
+            carry += (u64)Cs[(dt2 * 128 + c) * 2] | ((u64)Cs[(dt2 * 128 + c) * 2 + 1] << 32);
+        }
+        if (nb > 0) t[nl++] = (u32)buf;
+        u32 r[kMaxL + 2];
+        barrett_tail(t, L, T.qv, T.mu, r);
+        for (unsigned j = 0; j < L; ++j) Ds[c * RS + j] = r[j];
+    }
+    __syncthreads();
+    u32* dst = out + ((elem0 + e) * (size_t)N + c0) * L;
+    for (unsigned idx = tid; idx < 128 * L; idx += nthreads) {
+        const unsigned c = idx / L, j = idx - c * L;
+        dst[idx] = Ds[c * RS + j];
+    }
+}
+
+}  // namespace fast
+
 // ============================================================ host side
 typedef std::vector<u32> Big;
 
@@ -463,6 +1059,18 @@ u32 mod_big_small(const Big& a, u32 p) {   // a mod p
     return (u32)r;
 }
 
+struct FastCtx {
+    bool built = false;          // tables and buffers exist
+    bool ok = false;             // verified against the old pipeline, selected
+    fast::FT ft{};
+    unsigned R = 0, D = 0, ND = 0, NDP = 0, nDT = 0, TILE = 0, tileLog = 0;
+    u32 *ra = nullptr, *rb = nullptr, *vbuf = nullptr;
+    unsigned Emax = 4, E = 1, nt2 = 0;
+    // profile of the chosen configuration, milliseconds per batch element
+    double ms_k1 = 0, ms_k2 = 0, ms_k4a = 0, ms_k4b = 0, ms_total = 0, ms_old = 0;
+    std::string note;
+};
+
 struct State {
     unsigned N = 0, L = 0, R = 0, C = 0, LM = 0;
     Tables T{};
@@ -484,6 +1092,9 @@ struct State {
     // Output buffer for the next case, allocated and page-faulted off the clock.
     std::vector<u32> outbuf;
     std::thread bg;
+    FastCtx fx;
+    std::vector<u32> qlimbs;
+    unsigned W = 0;
     void join_bg() { if (bg.joinable()) bg.join(); }
 };
 
@@ -699,6 +1310,405 @@ void ntt_inverse(const State& s, u32* data, size_t nvec) {
     sync_check("inverse NTT");
 }
 
+Big big_div_small(const Big& a, u32 d) {
+    Big q(a.size(), 0);
+    u64 rem = 0;
+    for (size_t i = a.size(); i-- > 0;) {
+        const u64 cur = (rem << 32) | a[i];
+        q[i] = (u32)(cur / d);
+        rem = cur % d;
+    }
+    big_trim(q);
+    return q;
+}
+
+// base-2^w digits of v (little endian limbs), `count` digits.
+std::vector<u32> to_digits(const Big& v, unsigned w, unsigned count) {
+    std::vector<u32> out(count, 0);
+    for (unsigned d = 0; d < count; ++d) {
+        const size_t bit = (size_t)d * w;
+        const size_t a = bit >> 5;
+        const unsigned sft = bit & 31;
+        u64 lo = a < v.size() ? v[a] : 0, hi = a + 1 < v.size() ? v[a + 1] : 0;
+        const u64 x = ((hi << 32) | lo) >> sft;
+        out[d] = (u32)(x & ((1u << w) - 1));
+    }
+    return out;
+}
+
+#ifdef FHERMA_CPU_EMU
+void fx_copy_const(const std::vector<u32>& v) {
+    std::memcpy(fast::c_conv, v.data(), v.size() * sizeof(u32));
+}
+#else
+void fx_copy_const(const std::vector<u32>& v) {
+    ck(cudaMemcpyToSymbol(fast::c_conv, v.data(), v.size() * sizeof(u32)), "c_conv upload");
+}
+#endif
+
+size_t fx_smem_k1(const FastCtx& x) { return ((size_t)32 * fast::kLstage + (size_t)8 * x.D * 32) * 4; }
+size_t fx_smem_k2(const FastCtx& x) { return 2 * ((size_t)x.TILE + (x.TILE >> 3) + 8) * 4; }
+size_t fx_smem_k4a() { return (size_t)8 * 256 * 4; }
+size_t fx_smem_k4b(const FastCtx& x) {
+    const size_t RS = x.NDP | 1u;
+    return (std::max<size_t>((size_t)fast::kPR * 128, 128 * RS) + (size_t)x.nDT * 128 * 2) * 4;
+}
+
+// Fast path applies to N = 2^n with the radix-8 + tile structure and W <= 1792.
+bool fast_supported(unsigned N, unsigned L, unsigned W) {
+    if (N < 256 || N > (1u << 17) || (N & (N - 1))) return false;
+    if (L < 1 || L > fast::kLstage) return false;
+    if ((W + fast::kDigW - 1) / fast::kDigW > 64) return false;
+    return true;
+}
+
+// Builds every table and buffer of the fast path. Throws on failure.
+void fast_build(State* s, const Big& q, unsigned W) {
+    FastCtx& x = s->fx;
+    const unsigned N = s->N, L = s->L;
+    unsigned logN = 0;
+    while ((1u << logN) < N) ++logN;
+    x.tileLog = logN - 3;
+    x.TILE = N >> 3;
+
+    // primes p = k*2N + 1 in (2^29, 2^30), largest first, until prod > 16 N q^2
+    Big q2 = big_mul(q, q);
+    Big target = big_mul_small(big_mul_small(q2, N), 16);
+    std::vector<u32> primes;
+    Big P(1, 1);
+    const u64 twoN = 2ull * N;
+    for (u64 k = ((1ull << 30) - 2) / twoN; k >= 1; --k) {
+        const u64 p = k * twoN + 1;
+        if (p >= (1ull << 30)) continue;
+        if (p <= (1ull << 29)) break;
+        if (!is_prime32((u32)p)) continue;
+        primes.push_back((u32)p);
+        P = big_mul_small(P, (u32)p);
+        if (big_cmp(P, target) > 0) break;
+    }
+    if (big_cmp(P, target) <= 0 || primes.size() > fast::kRmax)
+        throw std::runtime_error("fast path: not enough NTT primes");
+    const unsigned R = (unsigned)primes.size();
+    x.R = R;
+    x.D = (W + fast::kDigW - 1) / fast::kDigW;
+    x.ND = (W + 37 + fast::kOutW - 1) / fast::kOutW;
+    x.nDT = (x.ND + fast::kTd - 1) / fast::kTd;
+    x.NDP = x.nDT * fast::kTd;
+
+    std::vector<u32> vp(R), vpinv(R), vr32(R), vkadd(R), vinvP(R), vinvPs(R), vnr(R), vnrs(R);
+    std::vector<float> vrcp(R);
+    std::vector<u32> psi((size_t)R * N), psis((size_t)R * N), ipsi((size_t)R * N), ipsis((size_t)R * N);
+    std::vector<u32> mtab((size_t)R * x.NDP, 0), pneg(x.NDP, 0);
+    std::vector<u32> conv(128 * 64, 0);
+
+    for (unsigned i = 0; i < R; ++i) {
+        const u32 p = primes[i];
+        vp[i] = p;
+        u32 inv = p;
+        for (int it = 0; it < 5; ++it) inv *= 2u - p * inv;
+        vpinv[i] = inv;
+        vr32[i] = (u32)((1ull << 32) % p);
+        vrcp[i] = 1.0f / (float)p;
+        const u32 qm = mod_big_small(q, p);
+        vkadd[i] = (u32)((u64)(N % p) * qm % p * qm % p);
+        const u32 ninv = (u32)powmod(N, p - 2, p);
+        vnr[i] = (u32)((u64)ninv * vr32[i] % p);
+        vnrs[i] = (u32)(((u64)vnr[i] << 32) / p);
+
+        u32 root = 0;
+        for (u32 c = 2; c < p; ++c) {
+            u64 w = powmod(c, (p - 1) / twoN, p);
+            if (powmod(w, N, p) == p - 1) { root = (u32)w; break; }
+        }
+        if (!root) throw std::runtime_error("fast path: no root of unity");
+        const u32 iroot = (u32)powmod(root, p - 2, p);
+        std::vector<u32> pw(N), ipw(N);
+        pw[0] = ipw[0] = 1;
+        for (unsigned k = 1; k < N; ++k) {
+            pw[k] = (u32)((u64)pw[k - 1] * root % p);
+            ipw[k] = (u32)((u64)ipw[k - 1] * iroot % p);
+        }
+        for (unsigned k = 0; k < N; ++k) {
+            unsigned br = 0;
+            for (unsigned b = 0; b < logN; ++b) if (k & (1u << b)) br |= 1u << (logN - 1 - b);
+            const size_t at = (size_t)i * N + k;
+            psi[at] = pw[br];   psis[at] = (u32)(((u64)psi[at] << 32) / p);
+            ipsi[at] = ipw[br]; ipsis[at] = (u32)(((u64)ipsi[at] << 32) / p);
+        }
+        // input-conversion constants: 2^(28 d + 32) mod p
+        for (unsigned d = 0; d < x.D; ++d) conv[(size_t)i * 64 + d] = (u32)powmod(2, (u64)fast::kDigW * d + 32, p);
+    }
+    // CRT constants:  (P/p_i)^-1 mod p_i  and the digits of (P/p_i) mod q
+    for (unsigned i = 0; i < R; ++i) {
+        const u32 p = primes[i];
+        const Big Pi = big_div_small(P, p);
+        const u32 pim = mod_big_small(Pi, p);
+        vinvP[i] = (u32)powmod(pim, p - 2, p);
+        vinvPs[i] = (u32)(((u64)vinvP[i] << 32) / p);
+        const Big m = big_mod(Pi, q, L);
+        const std::vector<u32> dg = to_digits(m, fast::kOutW, x.ND);
+        for (unsigned d = 0; d < x.ND; ++d) mtab[(size_t)i * x.NDP + d] = dg[d];
+    }
+    {   // q - (P mod q)
+        Big pm = big_mod(P, q, L);
+        pm.resize(L + 1, 0);
+        Big neg(L + 1, 0);
+        u64 borrow = 0;
+        for (unsigned j = 0; j <= L; ++j) {
+            const u64 qj = j < L ? q[j] : 0;
+            const u64 cur = qj - pm[j] - borrow;
+            neg[j] = (u32)cur;
+            borrow = (cur >> 63) & 1;
+        }
+        const std::vector<u32> dg = to_digits(neg, fast::kOutW, x.ND);
+        for (unsigned d = 0; d < x.ND; ++d) pneg[d] = dg[d];
+    }
+
+    fast::FT& T = x.ft;
+    T.p = upload(s, vp);       T.pinv = upload(s, vpinv);   T.r32 = upload(s, vr32);
+    T.kadd = upload(s, vkadd); T.invP = upload(s, vinvP);   T.invPs = upload(s, vinvPs);
+    T.nr = upload(s, vnr);     T.nrs = upload(s, vnrs);
+    T.rcp = (const float*)upload(s, vrcp);
+    T.psi = upload(s, psi);    T.psis = upload(s, psis);
+    T.ipsi = upload(s, ipsi);  T.ipsis = upload(s, ipsis);
+    T.mtab = upload(s, mtab);  T.pneg = upload(s, pneg);
+    T.qv = s->T.qv;            T.mu = s->T.mu;
+    T.N = N; T.R = R; T.L = L; T.D = x.D; T.ND = x.ND; T.NDP = x.NDP;
+    T.TILE = x.TILE; T.tileLog = x.tileLog;
+    fx_copy_const(conv);
+
+    const size_t resw = (size_t)x.Emax * R * N;
+    x.ra = (u32*)dmalloc(resw * sizeof(u32));
+    x.rb = (u32*)dmalloc(resw * sizeof(u32));
+    x.vbuf = (u32*)dmalloc((size_t)x.Emax * N * sizeof(u32));
+    x.nt2 = std::max<unsigned>(1, x.TILE / 16);
+#ifndef FHERMA_CPU_EMU
+    ck(cudaFuncSetAttribute(fast::k1_convert, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1(x)), "smem k1");
+    ck(cudaFuncSetAttribute(fast::k2_ntt, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)), "smem k2");
+    ck(cudaFuncSetAttribute(fast::k4b_crt, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k4b(x)), "smem k4b");
+#endif
+    x.built = true;
+}
+
+// ------------------------------------------------------------------ launchers
+void fx_launch_k1(const FastCtx& x, const u32* a, const u32* b, size_t elem0, unsigned E) {
+    dim3 grid(x.TILE / 32, E, 2);
+#ifdef FHERMA_CPU_EMU
+    emu::launch(grid, dim3(fast::kNW1 * 32), fx_smem_k1(x),
+                [&] { fast::k1_convert(a, b, x.ra, x.rb, x.ft, elem0); });
+#else
+    fast::k1_convert<<<grid, fast::kNW1 * 32, fx_smem_k1(x)>>>(a, b, x.ra, x.rb, x.ft, elem0);
+    sync_check("fast k1");
+#endif
+}
+void fx_launch_k2(const FastCtx& x, unsigned E) {
+    dim3 grid(E, x.ft.N / x.TILE, x.R);
+#ifdef FHERMA_CPU_EMU
+    emu::launch(grid, dim3(x.nt2), fx_smem_k2(x), [&] { fast::k2_ntt(x.ra, x.rb, x.ft); });
+#else
+    fast::k2_ntt<<<grid, x.nt2, fx_smem_k2(x)>>>(x.ra, x.rb, x.ft);
+    sync_check("fast k2");
+#endif
+}
+void fx_launch_k4a(const FastCtx& x, unsigned E) {
+    dim3 grid(x.TILE / 32, E);
+#ifdef FHERMA_CPU_EMU
+    emu::launch(grid, dim3(256), fx_smem_k4a(), [&] { fast::k4a_inv(x.ra, x.vbuf, x.ft); });
+#else
+    fast::k4a_inv<<<grid, 256, fx_smem_k4a()>>>(x.ra, x.vbuf, x.ft);
+    sync_check("fast k4a");
+#endif
+}
+void fx_launch_k4b(const FastCtx& x, u32* c, size_t elem0, unsigned E) {
+    dim3 grid(x.ft.N / 128, E);
+#ifdef FHERMA_CPU_EMU
+    emu::launch(grid, dim3(32 * x.nDT), fx_smem_k4b(x),
+                [&] { fast::k4b_crt(x.ra, x.vbuf, c, x.ft, elem0); });
+#else
+    fast::k4b_crt<<<grid, 32 * x.nDT, fx_smem_k4b(x)>>>(x.ra, x.vbuf, c, x.ft, elem0);
+    sync_check("fast k4b");
+#endif
+}
+
+void run_fast(State* s, const u32* a, const u32* b, u32* c, size_t B) {
+    FastCtx& x = s->fx;
+    for (size_t e0 = 0; e0 < B; e0 += x.E) {
+        const unsigned E = (unsigned)std::min<size_t>(x.E, B - e0);
+        fx_launch_k1(x, a + e0 * (size_t)s->N * s->L, b + e0 * (size_t)s->N * s->L, 0, E);
+        fx_launch_k2(x, E);
+        fx_launch_k4a(x, E);
+        fx_launch_k4b(x, c + e0 * (size_t)s->N * s->L, 0, E);
+    }
+}
+
+// The verified pipeline of the previous commits (Garner reconstruction).
+void run_old(State* s, const u32* ga0, const u32* gb0, u32* gc0, size_t B) {
+    const size_t per = (size_t)s->N * s->L;
+    for (size_t start = 0; start < B; start += s->C) {
+        const size_t cnt = std::min<size_t>(s->C, B - start);
+        const u32* ga = ga0 + start * per;
+        const u32* gb = gb0 + start * per;
+        u32* gc = gc0 + start * per;
+        residues(*s, ga, s->d_ra, cnt);
+        residues(*s, gb, s->d_rb, cnt);
+        const size_t nvec = cnt * s->R;
+        ntt_forward(*s, s->d_ra, nvec);
+        ntt_forward(*s, s->d_rb, nvec);
+        const size_t elems = nvec * s->N;
+#ifdef FHERMA_CPU_EMU
+        for (size_t g = 0; g < elems; ++g) pointwise_one(g, s->d_ra, s->d_rb, s->T, s->N, s->R);
+#else
+        k_pointwise<<<(unsigned)((elems + 255) / 256), 256>>>(s->d_ra, s->d_rb, s->T, s->N, s->R, elems);
+        sync_check("pointwise");
+#endif
+        ntt_inverse(*s, s->d_ra, nvec);
+        const size_t coeffs = cnt * s->N;
+#ifdef FHERMA_CPU_EMU
+        for (size_t g = 0; g < coeffs; ++g) recon_one(g, s->d_ra, gc, s->T, s->N, s->R, s->L);
+#else
+        k_recon<<<(unsigned)((coeffs + 127) / 128), 128>>>(s->d_ra, gc, s->T, s->N, s->R, s->L, coeffs);
+        sync_check("reconstruction");
+#endif
+    }
+}
+
+// ------------------------------------------------------- self-test and tuning
+struct TestBatch {
+    size_t B = 0, per = 0;
+    u32 *a = nullptr, *b = nullptr, *c0 = nullptr, *c1 = nullptr;
+    std::vector<u32> ha, hb;
+};
+
+// Inputs below 2^(W-1) < q, plus the extremes q-1 and zero.
+void make_test_inputs(State* s, unsigned W, TestBatch& t, size_t B) {
+    const unsigned N = s->N, L = s->L;
+    t.B = B; t.per = (size_t)N * L;
+    t.ha.assign(B * t.per, 0); t.hb.assign(B * t.per, 0);
+    u64 st = 0x9E3779B97F4A7C15ull;
+    auto rnd = [&]() { st ^= st << 13; st ^= st >> 7; st ^= st << 17; return (u32)(st >> 16); };
+    const unsigned topbits = W - 32 * (L - 1);
+    const u32 topmask = (1u << (topbits - 1)) - 1;     // keeps the value below 2^(W-1)
+    for (size_t e = 0; e < B; ++e)
+        for (unsigned i = 0; i < N; ++i)
+            for (unsigned j = 0; j < L; ++j) {
+                u32 va = rnd(), vb = rnd();
+                if (j == L - 1) { va &= topmask; vb &= topmask; }
+                const size_t at = e * t.per + (size_t)i * L + j;
+                t.ha[at] = va; t.hb[at] = vb;
+                if (e == 1) { t.ha[at] = s->qlimbs[j]; t.hb[at] = s->qlimbs[j]; }   // q-1 everywhere
+                if (e == 2) t.ha[at] = 0;                                            // zero * random
+            }
+    if (B > 1) for (unsigned i = 0; i < N; ++i) {      // q - 1 = q with the lowest bit cleared
+        t.ha[1 * t.per + (size_t)i * L] &= ~1u; t.hb[1 * t.per + (size_t)i * L] &= ~1u;
+    }
+    t.a = (u32*)dmalloc(B * t.per * sizeof(u32));
+    t.b = (u32*)dmalloc(B * t.per * sizeof(u32));
+    t.c0 = (u32*)dmalloc(B * t.per * sizeof(u32));
+    t.c1 = (u32*)dmalloc(B * t.per * sizeof(u32));
+    h2d(t.a, t.ha.data(), B * t.per * sizeof(u32));
+    h2d(t.b, t.hb.data(), B * t.per * sizeof(u32));
+}
+void free_test_batch(TestBatch& t) { dfree(t.a); dfree(t.b); dfree(t.c0); dfree(t.c1); }
+
+#ifdef FHERMA_CPU_EMU
+double fx_time_ms(State* s, const TestBatch& t, double* parts) { (void)s; (void)t; (void)parts; return 0; }
+#else
+// Milliseconds for the fast pipeline on the batch; parts[] gets k1,k2,k4a,k4b.
+double fx_time_ms(State* s, const TestBatch& t, double* parts) {
+    FastCtx& x = s->fx;
+    const size_t per = t.per;
+    cudaEvent_t ev[5];
+    for (auto& e : ev) ck(cudaEventCreate(&e), "event");
+    double sum[4] = {0, 0, 0, 0}, total = 0;
+    cudaEvent_t t0, t1;
+    ck(cudaEventCreate(&t0), "event"); ck(cudaEventCreate(&t1), "event");
+    for (size_t e0 = 0; e0 < t.B; e0 += x.E) {
+        const unsigned E = (unsigned)std::min<size_t>(x.E, t.B - e0);
+        ck(cudaEventRecord(ev[0]), "rec");
+        fx_launch_k1(x, t.a + e0 * per, t.b + e0 * per, 0, E);
+        ck(cudaEventRecord(ev[1]), "rec");
+        fx_launch_k2(x, E);
+        ck(cudaEventRecord(ev[2]), "rec");
+        fx_launch_k4a(x, E);
+        ck(cudaEventRecord(ev[3]), "rec");
+        fx_launch_k4b(x, t.c1 + e0 * per, 0, E);
+        ck(cudaEventRecord(ev[4]), "rec");
+        ck(cudaEventSynchronize(ev[4]), "sync");
+        for (int k = 0; k < 4; ++k) {
+            float ms = 0; ck(cudaEventElapsedTime(&ms, ev[k], ev[k + 1]), "elapsed");
+            sum[k] += ms;
+        }
+    }
+    (void)t0; (void)t1;
+    for (int k = 0; k < 4; ++k) { total += sum[k]; if (parts) parts[k] = sum[k]; }
+    for (auto& e : ev) cudaEventDestroy(e);
+    cudaEventDestroy(t0); cudaEventDestroy(t1);
+    return total;
+}
+#endif
+
+bool fx_matches(State* s, TestBatch& t, std::string& why) {
+    try {
+        run_old(s, t.a, t.b, t.c0, t.B);
+        dsync();
+        run_fast(s, t.a, t.b, t.c1, t.B);
+        dsync();
+    } catch (const std::exception& ex) { why = ex.what(); return false; }
+    std::vector<u32> r0(t.B * t.per), r1(t.B * t.per);
+    d2h(r0.data(), t.c0, r0.size() * sizeof(u32));
+    d2h(r1.data(), t.c1, r1.size() * sizeof(u32));
+    if (r0 != r1) { why = "fast result differs from the verified pipeline"; return false; }
+    return true;
+}
+
+// Verify the fast path against the old one, then pick E / threads by timing.
+void fast_tune(State* s, unsigned W, unsigned B) {
+    FastCtx& x = s->fx;
+    const unsigned Bt = std::max<unsigned>(3, std::min<unsigned>(B, 8));
+    TestBatch t;
+    make_test_inputs(s, W, t, Bt);
+    std::string why;
+    x.E = 1; x.nt2 = std::max<unsigned>(1, x.TILE / 16);
+    if (!fx_matches(s, t, why)) { x.ok = false; x.note = why; free_test_batch(t); return; }
+    x.ok = true;
+#ifndef FHERMA_CPU_EMU
+    double best = 1e30; unsigned bE = 1, bNt = x.nt2;
+    const unsigned divs[2] = {16, 32};
+    const unsigned Es[3] = {1, 2, 4};
+    for (unsigned di = 0; di < 2; ++di)
+        for (unsigned ei = 0; ei < 3; ++ei) {
+            x.E = Es[ei]; x.nt2 = std::max<unsigned>(1, x.TILE / divs[di]);
+            try {
+                fx_time_ms(s, t, nullptr);                       // warm up
+                double m = 1e30;
+                for (int rep = 0; rep < 3; ++rep) m = std::min(m, fx_time_ms(s, t, nullptr));
+                if (m < best) { best = m; bE = x.E; bNt = x.nt2; }
+            } catch (const std::exception&) { cudaGetLastError(); }
+        }
+    x.E = bE; x.nt2 = bNt;
+    // re-verify the chosen configuration and record its profile
+    if (!fx_matches(s, t, why)) { x.ok = false; x.note = why; free_test_batch(t); return; }
+    double parts[4] = {0, 0, 0, 0};
+    double tot = 1e30;
+    for (int rep = 0; rep < 3; ++rep) {
+        double pp[4]; double m = fx_time_ms(s, t, pp);
+        if (m < tot) { tot = m; for (int k = 0; k < 4; ++k) parts[k] = pp[k]; }
+    }
+    x.ms_k1 = parts[0] / t.B; x.ms_k2 = parts[1] / t.B; x.ms_k4a = parts[2] / t.B; x.ms_k4b = parts[3] / t.B;
+    x.ms_total = tot / t.B;
+    {   // the old pipeline on the same batch, for comparison
+        cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+        run_old(s, t.a, t.b, t.c0, t.B); dsync();
+        cudaEventRecord(a); run_old(s, t.a, t.b, t.c0, t.B); cudaEventRecord(b); cudaEventSynchronize(b);
+        float ms = 0; cudaEventElapsedTime(&ms, a, b); x.ms_old = ms / t.B;
+        cudaEventDestroy(a); cudaEventDestroy(b);
+        // never be slower than the pipeline we already trust
+        if (x.ms_total > x.ms_old) { x.ok = false; x.note = "old pipeline is faster"; }
+    }
+#endif
+    free_test_batch(t);
+}
+
 }  // namespace
 
 // ================================================================== API
@@ -839,10 +1849,29 @@ void* fherma_init(const fherma::Point& pt) {
     s->d_b = (u32*)dmalloc(words0 * sizeof(u32));
     s->d_c = (u32*)dmalloc(words0 * sizeof(u32));
     s->cap = words0;
+    s->qlimbs.assign(q.begin(), q.end());
+    s->W = pt.W;
     xfer_setup(s);
     s->words = words0;
     // The host buffer for the first answer: allocated and page-faulted now.
     s->bg = std::thread([s, words0] { std::vector<u32> v(words0); s->outbuf = std::move(v); });
+
+    // The fast pipeline is only used if it reproduces the verified one exactly.
+    if (fast_supported(N, L, pt.W)) {
+        try {
+            fast_build(s, q, pt.W);
+            fast_tune(s, pt.W, std::max<unsigned>(1, pt.B));
+        } catch (const std::exception& ex) {
+            s->fx.ok = false;
+            s->fx.note = ex.what();
+#ifndef FHERMA_CPU_EMU
+            cudaGetLastError();
+#endif
+        }
+    } else {
+        s->fx.note = "shape not supported by the fast path";
+    }
+    if (!s->fx.ok) fprintf(stderr, "[polymul] fast path off: %s\n", s->fx.note.c_str());
     return s;
 }
 
@@ -883,32 +1912,8 @@ fherma::Outputs fherma_run(void* state, const fherma::Inputs& in) {
     const size_t per = (size_t)s->N * s->L;
     const size_t B = s->words / per;
 
-    for (size_t start = 0; start < B; start += s->C) {
-        const size_t cnt = std::min<size_t>(s->C, B - start);
-        const u32* ga = s->d_a + start * per;
-        const u32* gb = s->d_b + start * per;
-        u32* gc = s->d_c + start * per;
-        residues(*s, ga, s->d_ra, cnt);
-        residues(*s, gb, s->d_rb, cnt);
-        const size_t nvec = cnt * s->R;
-        ntt_forward(*s, s->d_ra, nvec);
-        ntt_forward(*s, s->d_rb, nvec);
-        const size_t elems = nvec * s->N;
-#ifdef FHERMA_CPU_EMU
-        for (size_t g = 0; g < elems; ++g) pointwise_one(g, s->d_ra, s->d_rb, s->T, s->N, s->R);
-#else
-        k_pointwise<<<(unsigned)((elems + 255) / 256), 256>>>(s->d_ra, s->d_rb, s->T, s->N, s->R, elems);
-        sync_check("pointwise");
-#endif
-        ntt_inverse(*s, s->d_ra, nvec);
-        const size_t coeffs = cnt * s->N;
-#ifdef FHERMA_CPU_EMU
-        for (size_t g = 0; g < coeffs; ++g) recon_one(g, s->d_ra, gc, s->T, s->N, s->R, s->L);
-#else
-        k_recon<<<(unsigned)((coeffs + 127) / 128), 128>>>(s->d_ra, gc, s->T, s->N, s->R, s->L, coeffs);
-        sync_check("reconstruction");
-#endif
-    }
+    if (s->fx.ok) run_fast(s, s->d_a, s->d_b, s->d_c, B);
+    else run_old(s, s->d_a, s->d_b, s->d_c, B);
     dsync();   // the timer must not stop before the kernels have finished
 
     fherma::Outputs out;
@@ -944,6 +1949,31 @@ void fherma_free(void* state) {
     xfer_teardown(s);
     dfree(s->d_a); dfree(s->d_b); dfree(s->d_c);
     dfree(s->d_ra); dfree(s->d_rb);
+    dfree(s->fx.ra); dfree(s->fx.rb); dfree(s->fx.vbuf);
     for (void* p : s->owned) dfree(p);
     delete s;
+}
+
+// Numbers only the solution knows: which pipeline ran, and what it measured at
+// init on a small batch (milliseconds per batch element, one core of the run).
+std::vector<std::pair<std::string, double>> fherma_metrics(void* state) {
+    State* s = static_cast<State*>(state);
+    const FastCtx& x = s->fx;
+    std::vector<std::pair<std::string, double>> m;
+    m.emplace_back("fast_path", x.ok ? 1.0 : 0.0);
+    m.emplace_back("rns_primes", (double)x.R);
+    m.emplace_back("elems_per_launch", (double)x.E);
+    m.emplace_back("k2_threads", (double)x.nt2);
+    m.emplace_back("ms_per_elem_k1_convert", x.ms_k1);
+    m.emplace_back("ms_per_elem_k2_ntt", x.ms_k2);
+    m.emplace_back("ms_per_elem_k4a_inv", x.ms_k4a);
+    m.emplace_back("ms_per_elem_k4b_crt", x.ms_k4b);
+    m.emplace_back("ms_per_elem_fast_total", x.ms_total);
+    m.emplace_back("ms_per_elem_old_pipeline", x.ms_old);
+    if (!x.ok && !x.note.empty()) {
+        std::string n = x.note.substr(0, 70);
+        for (char& ch : n) if (!isalnum((unsigned char)ch)) ch = '_';
+        m.emplace_back("why_off_" + n, 1.0);
+    }
+    return m;
 }
