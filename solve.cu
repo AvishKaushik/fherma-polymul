@@ -92,6 +92,8 @@ using emu::uint2;
 #define __constant__ static
 #define __launch_bounds__(...)
 #define __ldg(p) (*(p))
+#define __ldcs(p) (*(p))
+#define __stcs(p, v) (*(p) = (v))
 #define DYN_SMEM(type, name) type* name = reinterpret_cast<type*>(emu::blk->smem.data())
 #else
 #include <cuda_runtime.h>
@@ -476,6 +478,15 @@ HD inline void bf_gs(u32& x, u32& y, u32 w, u32 ws, u32 p, u32 p2) {
     x = s;
     y = shoup_lazy(d, w, ws, p);
 }
+// Inverse butterfly that takes its twiddle from the FORWARD table: with the
+// bit-reversed layout ipsi[m+i] == -psi[2m-1-i] (mod p), hence
+// (x-y)*ipsi == (y-x)*psi[2m-1-i].  Same ranges as bf_gs.
+HD inline void bf_gs_f(u32& x, u32& y, u32 w, u32 ws, u32 p, u32 p2) {
+    const u32 s = cond_sub(x + y, p2);
+    const u32 d = y - x + p2;
+    x = s;
+    y = shoup_lazy(d, w, ws, p);
+}
 // A radix-2^K network on x[0 .. 2^K); stage s uses 2^s twiddles w[2^s - 1 + c].
 template <int K>
 HD inline void net_fwd(u32* x, const u32* w, const u32* ws, u32 p, u32 p2) {
@@ -502,6 +513,31 @@ HD inline void net_inv(u32* x, const u32* w, const u32* ws, u32 p, u32 p2) {
             bf_gs(x[jl], x[jl + half], w[(1 << s) - 1 + c], ws[(1 << s) - 1 + c], p, p2);
         }
     }
+}
+
+template <int K>
+HD inline void net_inv_f(u32* x, const u32* w, const u32* ws, u32 p, u32 p2) {
+#pragma unroll
+    for (int s = K - 1; s >= 0; --s) {
+        const int half = 1 << (K - 1 - s);
+#pragma unroll
+        for (int jl = 0; jl < (1 << K); ++jl) {
+            if (jl & half) continue;
+            const int c = jl >> (K - s);
+            bf_gs_f(x[jl], x[jl + half], w[(1 << s) - 1 + c], ws[(1 << s) - 1 + c], p, p2);
+        }
+    }
+}
+// Radix-8 inverse twiddles (stage s, sub-group c -> psi[2^(s+1) - 1 - c]).
+DEV void tw8_inv(u32* w, u32* ws, const u32* tbl, const u32* tbls) {
+#pragma unroll
+    for (int s = 0; s < 3; ++s)
+#pragma unroll
+        for (int c = 0; c < (1 << s); ++c) {
+            const int idx = (2 << s) - 1 - c;
+            w[(1 << s) - 1 + c] = __ldg(tbl + idx);
+            ws[(1 << s) - 1 + c] = __ldg(tbls + idx);
+        }
 }
 
 // 64-bit accumulator (value * 2^32 mod p after the constants' 2^32 factor) -> [0, p)
@@ -601,7 +637,7 @@ k1_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
 
     for (unsigned j = 0; j < 8; ++j) {
         const u32* src = limbs + (size_t)(k0 + j * TILE) * L;
-        for (unsigned idx = tid; idx < 32 * L; idx += nthreads) raw[idx] = src[idx];
+        for (unsigned idx = tid; idx < 32 * L; idx += nthreads) raw[idx] = __ldcs(src + idx);
         __syncthreads();
         for (unsigned item = tid; item < 32 * D; item += nthreads) {
             const unsigned c = item & 31, d = item >> 5;
@@ -671,10 +707,26 @@ DEV void tw_load(u32* w, u32* ws, const u32* tbl, const u32* tbls, unsigned q0) 
         }
 }
 
+// Inverse twiddles of a radix-2^K unit, read from the forward table (see bf_gs_f).
+// q0 = M0 + g (first-stage group), M0 = number of groups of the first stage;
+// stage s, sub-group c reads psi[((3*M0 - q0 - 1) << s) + (2^s - 1 - c)].
+template <int K>
+DEV void tw_load_rev(u32* w, u32* ws, const u32* tbl, const u32* tbls, unsigned q0, unsigned M0) {
+    const unsigned qr = 3 * M0 - q0 - 1;
+#pragma unroll
+    for (int s = 0; s < K; ++s)
+#pragma unroll
+        for (int c = 0; c < (1 << s); ++c) {
+            const unsigned idx = (qr << s) + ((1u << s) - 1 - c);
+            w[(1 << s) - 1 + c] = __ldg(tbl + idx);
+            ws[(1 << s) - 1 + c] = __ldg(tbls + idx);
+        }
+}
+
 struct K2Ctx {
     unsigned N, TILE, S, tau, NT, tid;
     u32 *sA, *sB, *gA, *gB;
-    const u32 *psi, *psis, *ipsi, *ipsis;
+    const u32 *psi, *psis;
     u32 p, p2, pinv, nr, nrs;
 };
 
@@ -735,8 +787,8 @@ DEV void turn_pass(const K2Ctx& c, unsigned lt, bool from_g, bool to_g) {
         net_fwd<K>(xb, tw, tws, c.p, c.p2);
 #pragma unroll
         for (int j = 0; j < (1 << K); ++j) xa[j] = pw_mul(xa[j], xb[j], c.p, c.pinv, c.nr, c.nrs);
-        tw_load<K>(tw, tws, c.ipsi, c.ipsis, q0);
-        net_inv<K>(xa, tw, tws, c.p, c.p2);
+        tw_load_rev<K>(tw, tws, c.psi, c.psis, q0, c.N >> (lt + 1));
+        net_inv_f<K>(xa, tw, tws, c.p, c.p2);
 #pragma unroll
         for (int j = 0; j < (1 << K); ++j) {
             const unsigned pos = base + ((unsigned)j << dsh);
@@ -754,8 +806,8 @@ DEV void inv_pass(const K2Ctx& c, unsigned lt, bool to_g) {
 #pragma unroll
         for (int j = 0; j < (1 << K); ++j) xa[j] = c.sA[padi(base + ((unsigned)j << dsh))];
         u32 tw[(1 << K)], tws[(1 << K)];
-        tw_load<K>(tw, tws, c.ipsi, c.ipsis, q0);
-        net_inv<K>(xa, tw, tws, c.p, c.p2);
+        tw_load_rev<K>(tw, tws, c.psi, c.psis, q0, c.N >> (lt + 1));
+        net_inv_f<K>(xa, tw, tws, c.p, c.p2);
 #pragma unroll
         for (int j = 0; j < (1 << K); ++j) {
             const unsigned pos = base + ((unsigned)j << dsh);
@@ -779,7 +831,7 @@ k2_ntt(u32* __restrict__ ra, u32* __restrict__ rb, FT T) {
     c.p = T.p[prime]; c.p2 = 2 * c.p; c.pinv = T.pinv[prime];
     c.nr = T.nr[prime]; c.nrs = T.nrs[prime];
     const size_t tb = (size_t)prime * T.N;
-    c.psi = T.psi + tb; c.psis = T.psis + tb; c.ipsi = T.ipsi + tb; c.ipsis = T.ipsis + tb;
+    c.psi = T.psi + tb; c.psis = T.psis + tb;
 
     const unsigned rem = c.S - 3, n8 = rem / 3, r = rem % 3;
     const unsigned npass = n8 + (r ? 1u : 0u) + 1u;
@@ -828,11 +880,8 @@ k4a_inv(u32* __restrict__ ra, u32* __restrict__ vout, FT T) {
 #pragma unroll
         for (int j = 0; j < 8; ++j) x[j] = row[(size_t)j * TILE];
         u32 w[7], ws[7];
-        const u32* tp = T.ipsi + (size_t)i * N + 1;
-        const u32* tps = T.ipsis + (size_t)i * N + 1;
-#pragma unroll
-        for (int q = 0; q < 7; ++q) { w[q] = __ldg(tp + q); ws[q] = __ldg(tps + q); }
-        net_inv<3>(x, w, ws, p, p2);
+        tw8_inv(w, ws, T.psi + (size_t)i * N, T.psis + (size_t)i * N);
+        net_inv_f<3>(x, w, ws, p, p2);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             u32 v = cond_sub(x[j], p);
@@ -949,7 +998,7 @@ k4b_crt(const u32* __restrict__ y, const u32* __restrict__ vin, u32* __restrict_
     u32* dst = out + ((elem0 + e) * (size_t)N + c0) * L;
     for (unsigned idx = tid; idx < 128 * L; idx += nthreads) {
         const unsigned c = idx / L, j = idx - c * L;
-        dst[idx] = Ds[c * RS + j];
+        __stcs(dst + idx, Ds[c * RS + j]);
     }
 }
 
@@ -997,11 +1046,8 @@ k4_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0) 
 #pragma unroll
             for (int j = 0; j < 8; ++j) x[j] = row[(size_t)j * TILE];
             u32 w[7], ws[7];
-            const u32* tp = T.ipsi + (size_t)i * N + 1;
-            const u32* tps = T.ipsis + (size_t)i * N + 1;
-#pragma unroll
-            for (int q = 0; q < 7; ++q) { w[q] = __ldg(tp + q); ws[q] = __ldg(tps + q); }
-            net_inv<3>(x, w, ws, p, p2);
+            tw8_inv(w, ws, T.psi + (size_t)i * N, T.psis + (size_t)i * N);
+            net_inv_f<3>(x, w, ws, p, p2);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 u32 v = cond_sub(x[j], p);
@@ -1091,7 +1137,7 @@ k4_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0) 
     for (unsigned idx = tid; idx < 128 * L; idx += nthreads) {
         const unsigned c = idx / L, j = idx - c * L;
         const size_t pos = (size_t)kb + (c & 15) + (size_t)(c >> 4) * TILE;
-        dst[pos * L + j] = Ds[c * RS + j];
+        __stcs(dst + pos * L + j, Ds[c * RS + j]);
     }
 }
 
@@ -1212,6 +1258,10 @@ struct FastCtx {
     u32 *ra = nullptr, *rb = nullptr, *vbuf = nullptr;
     unsigned Emax = 4, E = 1, nt2 = 0;
     bool fuse4 = false;      // K4a+K4b fused into one kernel
+    void* stream = nullptr;  // cudaStream_t the fast pipeline runs on
+    bool l2win = false;      // twiddle tables pinned in L2 (access policy window)
+    const void* tab_ptr = nullptr; size_t tab_bytes = 0;
+    size_t max_window = 0, max_persist = 0;
     // profile of the chosen configuration, milliseconds per batch element
     double ms_k1 = 0, ms_k2 = 0, ms_k4a = 0, ms_k4b = 0, ms_total = 0, ms_old = 0;
     std::string note;
@@ -1548,7 +1598,9 @@ void fast_build(State* s, const Big& q, unsigned W) {
 
     std::vector<u32> vp(R), vpinv(R), vr32(R), vkadd(R), vinvP(R), vinvPs(R), vnr(R), vnrs(R);
     std::vector<float> vrcp(R);
-    std::vector<u32> psi((size_t)R * N), psis((size_t)R * N), ipsi((size_t)R * N), ipsis((size_t)R * N);
+    std::vector<u32> tab((size_t)2 * R * N);            // [psi | psis]
+    u32* psi = tab.data();
+    u32* psis = tab.data() + (size_t)R * N;
     std::vector<u32> mtab((size_t)R * x.NDP, 0), pneg(x.NDP, 0);
     std::vector<u32> conv(128 * 64, 0);
 
@@ -1572,19 +1624,14 @@ void fast_build(State* s, const Big& q, unsigned W) {
             if (powmod(w, N, p) == p - 1) { root = (u32)w; break; }
         }
         if (!root) throw std::runtime_error("fast path: no root of unity");
-        const u32 iroot = (u32)powmod(root, p - 2, p);
-        std::vector<u32> pw(N), ipw(N);
-        pw[0] = ipw[0] = 1;
-        for (unsigned k = 1; k < N; ++k) {
-            pw[k] = (u32)((u64)pw[k - 1] * root % p);
-            ipw[k] = (u32)((u64)ipw[k - 1] * iroot % p);
-        }
+        std::vector<u32> pw(N);
+        pw[0] = 1;
+        for (unsigned k = 1; k < N; ++k) pw[k] = (u32)((u64)pw[k - 1] * root % p);
         for (unsigned k = 0; k < N; ++k) {
             unsigned br = 0;
             for (unsigned b = 0; b < logN; ++b) if (k & (1u << b)) br |= 1u << (logN - 1 - b);
             const size_t at = (size_t)i * N + k;
             psi[at] = pw[br];   psis[at] = (u32)(((u64)psi[at] << 32) / p);
-            ipsi[at] = ipw[br]; ipsis[at] = (u32)(((u64)ipsi[at] << 32) / p);
         }
         // input-conversion constants: 2^(28 d + 32) mod p
         for (unsigned d = 0; d < x.D; ++d) conv[(size_t)i * 64 + d] = (u32)powmod(2, (u64)fast::kDigW * d + 32, p);
@@ -1620,8 +1667,8 @@ void fast_build(State* s, const Big& q, unsigned W) {
     T.kadd = upload(s, vkadd); T.invP = upload(s, vinvP);   T.invPs = upload(s, vinvPs);
     T.nr = upload(s, vnr);     T.nrs = upload(s, vnrs);
     T.rcp = (const float*)upload(s, vrcp);
-    T.psi = upload(s, psi);    T.psis = upload(s, psis);
-    T.ipsi = upload(s, ipsi);  T.ipsis = upload(s, ipsis);
+    T.psi = upload(s, tab);    T.psis = T.psi + (size_t)R * N;
+    x.tab_ptr = T.psi; x.tab_bytes = tab.size() * sizeof(u32);
     T.mtab = upload(s, mtab);  T.pneg = upload(s, pneg);
     T.qv = s->T.qv;            T.mu = s->T.mu;
     T.N = N; T.R = R; T.L = L; T.D = x.D; T.ND = x.ND; T.NDP = x.NDP;
@@ -1634,6 +1681,16 @@ void fast_build(State* s, const Big& q, unsigned W) {
     x.vbuf = (u32*)dmalloc((size_t)x.Emax * N * sizeof(u32));
     x.nt2 = std::max<unsigned>(1, x.TILE / 16);
 #ifndef FHERMA_CPU_EMU
+    {
+        cudaStream_t st;
+        ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "fast stream");
+        x.stream = (void*)st;
+        int dev = 0, v = 0;
+        ck(cudaGetDevice(&dev), "device");
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMaxAccessPolicyWindowSize, dev) == cudaSuccess) x.max_window = (size_t)v;
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMaxPersistingL2CacheSize, dev) == cudaSuccess) x.max_persist = (size_t)v;
+        cudaGetLastError();
+    }
     ck(cudaFuncSetAttribute(fast::k1_convert, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1(x)), "smem k1");
     ck(cudaFuncSetAttribute(fast::k2_ntt, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)), "smem k2");
     ck(cudaFuncSetAttribute(fast::k4b_crt, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k4b(x)), "smem k4b");
@@ -1649,7 +1706,7 @@ void fx_launch_k1(const FastCtx& x, const u32* a, const u32* b, size_t elem0, un
     emu::launch(grid, dim3(fast::kNW1 * 32), fx_smem_k1(x),
                 [&] { fast::k1_convert(a, b, x.ra, x.rb, x.ft, elem0); });
 #else
-    fast::k1_convert<<<grid, fast::kNW1 * 32, fx_smem_k1(x)>>>(a, b, x.ra, x.rb, x.ft, elem0);
+    fast::k1_convert<<<grid, fast::kNW1 * 32, fx_smem_k1(x), (cudaStream_t)x.stream>>>(a, b, x.ra, x.rb, x.ft, elem0);
     sync_check("fast k1");
 #endif
 }
@@ -1658,7 +1715,7 @@ void fx_launch_k2(const FastCtx& x, unsigned E) {
 #ifdef FHERMA_CPU_EMU
     emu::launch(grid, dim3(x.nt2), fx_smem_k2(x), [&] { fast::k2_ntt(x.ra, x.rb, x.ft); });
 #else
-    fast::k2_ntt<<<grid, x.nt2, fx_smem_k2(x)>>>(x.ra, x.rb, x.ft);
+    fast::k2_ntt<<<grid, x.nt2, fx_smem_k2(x), (cudaStream_t)x.stream>>>(x.ra, x.rb, x.ft);
     sync_check("fast k2");
 #endif
 }
@@ -1667,7 +1724,7 @@ void fx_launch_k4a(const FastCtx& x, unsigned E) {
 #ifdef FHERMA_CPU_EMU
     emu::launch(grid, dim3(256), fx_smem_k4a(), [&] { fast::k4a_inv(x.ra, x.vbuf, x.ft); });
 #else
-    fast::k4a_inv<<<grid, 256, fx_smem_k4a()>>>(x.ra, x.vbuf, x.ft);
+    fast::k4a_inv<<<grid, 256, fx_smem_k4a(), (cudaStream_t)x.stream>>>(x.ra, x.vbuf, x.ft);
     sync_check("fast k4a");
 #endif
 }
@@ -1677,17 +1734,45 @@ void fx_launch_k4b(const FastCtx& x, u32* c, size_t elem0, unsigned E) {
     emu::launch(grid, dim3(32 * x.nDT), fx_smem_k4b(x),
                 [&] { fast::k4b_crt(x.ra, x.vbuf, c, x.ft, elem0); });
 #else
-    fast::k4b_crt<<<grid, 32 * x.nDT, fx_smem_k4b(x)>>>(x.ra, x.vbuf, c, x.ft, elem0);
+    fast::k4b_crt<<<grid, 32 * x.nDT, fx_smem_k4b(x), (cudaStream_t)x.stream>>>(x.ra, x.vbuf, c, x.ft, elem0);
     sync_check("fast k4b");
 #endif
 }
+
+// Keep the twiddle tables resident in L2 while the streaming data flows past.
+#ifdef FHERMA_CPU_EMU
+void fx_set_l2(State* s, bool on) { s->fx.l2win = on; }
+#else
+void fx_set_l2(State* s, bool on) {
+    FastCtx& x = s->fx;
+    cudaStreamAttrValue attr;
+    std::memset(&attr, 0, sizeof(attr));
+    if (on) {
+        if (x.max_window == 0 || x.max_persist == 0) throw std::runtime_error("no L2 persistence support");
+        const size_t win = std::min(x.tab_bytes, x.max_window);
+        const size_t aside = std::min(win, x.max_persist);
+        ck(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, aside), "L2 set-aside");
+        attr.accessPolicyWindow.base_ptr = const_cast<void*>(x.tab_ptr);
+        attr.accessPolicyWindow.num_bytes = win;
+        attr.accessPolicyWindow.hitRatio = std::min(1.0f, (float)aside / (float)win);
+        attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+        attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+    }
+    ck(cudaStreamSetAttribute((cudaStream_t)x.stream, cudaStreamAttributeAccessPolicyWindow, &attr), "L2 window");
+    if (!on) {
+        cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0);
+        cudaCtxResetPersistingL2Cache();
+    }
+    x.l2win = on;
+}
+#endif
 
 void fx_launch_k4f(const FastCtx& x, u32* c, size_t elem0, unsigned E) {
     dim3 grid(x.TILE / 16, E);
 #ifdef FHERMA_CPU_EMU
     emu::launch(grid, dim3(32 * x.nDT), fx_smem_k4f(x), [&] { fast::k4_fused(x.ra, c, x.ft, elem0); });
 #else
-    fast::k4_fused<<<grid, 32 * x.nDT, fx_smem_k4f(x)>>>(x.ra, c, x.ft, elem0);
+    fast::k4_fused<<<grid, 32 * x.nDT, fx_smem_k4f(x), (cudaStream_t)x.stream>>>(x.ra, c, x.ft, elem0);
     sync_check("fast k4 fused");
 #endif
 }
@@ -1782,6 +1867,7 @@ double fx_time_ms(State* s, const TestBatch& t, double* parts) { (void)s; (void)
 // Milliseconds for the fast pipeline on the batch; parts[] gets k1,k2,k4a,k4b.
 double fx_time_ms(State* s, const TestBatch& t, double* parts) {
     FastCtx& x = s->fx;
+    cudaStream_t st = (cudaStream_t)x.stream;
     const size_t per = t.per;
     cudaEvent_t ev[5];
     for (auto& e : ev) ck(cudaEventCreate(&e), "event");
@@ -1790,20 +1876,20 @@ double fx_time_ms(State* s, const TestBatch& t, double* parts) {
     ck(cudaEventCreate(&t0), "event"); ck(cudaEventCreate(&t1), "event");
     for (size_t e0 = 0; e0 < t.B; e0 += x.E) {
         const unsigned E = (unsigned)std::min<size_t>(x.E, t.B - e0);
-        ck(cudaEventRecord(ev[0]), "rec");
+        ck(cudaEventRecord(ev[0], st), "rec");
         fx_launch_k1(x, t.a + e0 * per, t.b + e0 * per, 0, E);
-        ck(cudaEventRecord(ev[1]), "rec");
+        ck(cudaEventRecord(ev[1], st), "rec");
         fx_launch_k2(x, E);
-        ck(cudaEventRecord(ev[2]), "rec");
+        ck(cudaEventRecord(ev[2], st), "rec");
         if (x.fuse4) {
-            ck(cudaEventRecord(ev[3]), "rec");
+            ck(cudaEventRecord(ev[3], st), "rec");
             fx_launch_k4f(x, t.c1 + e0 * per, 0, E);
         } else {
             fx_launch_k4a(x, E);
-            ck(cudaEventRecord(ev[3]), "rec");
+            ck(cudaEventRecord(ev[3], st), "rec");
             fx_launch_k4b(x, t.c1 + e0 * per, 0, E);
         }
-        ck(cudaEventRecord(ev[4]), "rec");
+        ck(cudaEventRecord(ev[4], st), "rec");
         ck(cudaEventSynchronize(ev[4]), "sync");
         for (int k = 0; k < 4; ++k) {
             float ms = 0; ck(cudaEventElapsedTime(&ms, ev[k], ev[k + 1]), "elapsed");
@@ -1880,6 +1966,19 @@ void fast_tune(State* s, unsigned W, unsigned B) {
     for (int rep = 0; rep < 3; ++rep) {
         double pp[4]; double m = fx_time_ms(s, t, pp);
         if (m < tot) { tot = m; for (int k = 0; k < 4; ++k) parts[k] = pp[k]; }
+    }
+    try {   // does pinning the twiddle tables in L2 help?
+        fx_set_l2(s, true);
+        double m1 = 1e30; double pp1[4] = {0, 0, 0, 0};
+        for (int rep = 0; rep < 3; ++rep) {
+            double pp[4]; double m = fx_time_ms(s, t, pp);
+            if (m < m1) { m1 = m; for (int k = 0; k < 4; ++k) pp1[k] = pp[k]; }
+        }
+        if (m1 < tot * 0.98) { tot = m1; for (int k = 0; k < 4; ++k) parts[k] = pp1[k]; }
+        else fx_set_l2(s, false);
+    } catch (const std::exception&) {
+        cudaGetLastError();
+        try { fx_set_l2(s, false); } catch (...) { cudaGetLastError(); }
     }
     x.ms_k1 = parts[0] / t.B; x.ms_k2 = parts[1] / t.B; x.ms_k4a = parts[2] / t.B; x.ms_k4b = parts[3] / t.B;
     x.ms_total = tot / t.B;
@@ -2143,6 +2242,9 @@ void fherma_free(void* state) {
     dfree(s->d_a); dfree(s->d_b); dfree(s->d_c);
     dfree(s->d_ra); dfree(s->d_rb);
     dfree(s->fx.ra); dfree(s->fx.rb); dfree(s->fx.vbuf);
+#ifndef FHERMA_CPU_EMU
+    if (s->fx.stream) cudaStreamDestroy((cudaStream_t)s->fx.stream);
+#endif
     for (void* p : s->owned) dfree(p);
     delete s;
 }
@@ -2157,6 +2259,7 @@ std::vector<std::pair<std::string, double>> fherma_metrics(void* state) {
     m.emplace_back("rns_primes", (double)x.R);
     m.emplace_back("elems_per_launch", (double)x.E);
     m.emplace_back("k4_fused", x.fuse4 ? 1.0 : 0.0);
+    m.emplace_back("l2_window", x.l2win ? 1.0 : 0.0);
     m.emplace_back("k2_threads", (double)x.nt2);
     m.emplace_back("ms_per_elem_k1_convert", x.ms_k1);
     m.emplace_back("ms_per_elem_k2_ntt", x.ms_k2);
