@@ -1776,6 +1776,9 @@ struct FastCtx {
     // profile of the chosen configuration, milliseconds per batch element
     double ms_k1 = 0, ms_k2 = 0, ms_k4a = 0, ms_k4b = 0, ms_total = 0, ms_old = 0, ms_k1_alu = 0;
     double full_k1 = 0, full_k2 = 0, full_k4a = 0, full_k4b = 0, full_total = 0;   // whole batch, ms
+    // tensor-core trials: status 0 not tried, 1 slower, 2 result differs, 3 launch/exception, 4 accepted
+    int tc1_status = 0, tc4_status = 0;
+    double tc1_ms = 0, tc4_ms = 0, tc_base_ms = 0;   // per element (autotune batch)
     // device calibration (ops per clock per SM; SM clock in MHz; DRAM copy GB/s)
     double b_imadwide = 0, b_imad32 = 0, b_iadd = 0, b_ffma = 0, b_mhz = 0, b_dram = 0, b_mma = 0;
     int b_sms = 0;
@@ -2641,13 +2644,17 @@ void fast_tune(State* s, unsigned W, unsigned B) {
         double m0 = 1e30;
         for (int rep = 0; rep < 3; ++rep) m0 = std::min(m0, fx_time_ms(s, t, nullptr));
         x.k1_tc = true;
+        x.tc_base_ms = m0 / t.B;
         try {
             fx_time_ms(s, t, nullptr);
             double m1 = 1e30;
             for (int rep = 0; rep < 3; ++rep) m1 = std::min(m1, fx_time_ms(s, t, nullptr));
+            x.tc1_ms = m1 / t.B;
             std::string w3;
-            if (!(m1 < m0 * 0.98 && fx_matches(s, t, w3))) x.k1_tc = false;
-        } catch (const std::exception&) { cudaGetLastError(); x.k1_tc = false; }
+            if (m1 >= m0 * 0.98) { x.k1_tc = false; x.tc1_status = 1; }
+            else if (!fx_matches(s, t, w3)) { x.k1_tc = false; x.tc1_status = 2; }
+            else x.tc1_status = 4;
+        } catch (const std::exception&) { cudaGetLastError(); x.k1_tc = false; x.tc1_status = 3; }
         x.ms_k1_alu = m0 / t.B;
     }
     {   // tensor-core CRT: same rule
@@ -2659,9 +2666,12 @@ void fast_tune(State* s, unsigned W, unsigned B) {
             fx_time_ms(s, t, nullptr);
             double m1 = 1e30;
             for (int rep = 0; rep < 3; ++rep) m1 = std::min(m1, fx_time_ms(s, t, nullptr));
+            x.tc4_ms = m1 / t.B;
             std::string w4;
-            if (!(m1 < m0 * 0.98 && fx_matches(s, t, w4))) x.k4_tc = false;
-        } catch (const std::exception&) { cudaGetLastError(); x.k4_tc = false; }
+            if (m1 >= m0 * 0.98) { x.k4_tc = false; x.tc4_status = 1; }
+            else if (!fx_matches(s, t, w4)) { x.k4_tc = false; x.tc4_status = 2; }
+            else x.tc4_status = 4;
+        } catch (const std::exception&) { cudaGetLastError(); x.k4_tc = false; x.tc4_status = 3; }
     }
     double parts[4] = {0, 0, 0, 0};
     double tot = 1e30;
@@ -2928,18 +2938,20 @@ void* fherma_init(const fherma::Point& pt) {
                  s->fx.R, s->fx.E, s->fx.nt2, (int)s->fx.fuse4, (int)s->fx.k1_tc, (int)s->fx.k4_tc, (int)s->fx.l2win, s->fx.ms_k1, s->fx.ms_k2, s->fx.ms_k4a, s->fx.ms_k4b, s->fx.ms_total, s->fx.ms_k1_alu, s->fx.ms_old);
     {
         const FastCtx& f = s->fx;
-        fprintf(stderr, "[polymul] full-batch profile (B=%u, ms): k1=%.2f k2=%.2f k4a=%.2f k4b(or fused k4)=%.2f total=%.2f\n",
-                std::max<unsigned>(1, pt.B), f.full_k1, f.full_k2, f.full_k4a, f.full_k4b, f.full_total);
+        fprintf(stderr, "[polymul] full-batch profile (B=%u, ms): k1=%.2f k2=%.2f k4a=%.2f k4b(or fused k4)=%.2f total=%.2f; tensor-core trials k1=%d k4=%d\n",
+                std::max<unsigned>(1, pt.B), f.full_k1, f.full_k2, f.full_k4a, f.full_k4b, f.full_total, f.tc1_status, f.tc4_status);
     }
 #ifdef POLYMUL_DIAG
     {   // diagnostic build: abort init and carry the numbers in the error message
         const FastCtx& f = s->fx;
-        char buf[900];
+        char buf[1400];
         snprintf(buf, sizeof buf,
             "DIAG fast=%d R=%u E=%u nt2=%u fusedK4=%d tcK1=%d tcK4=%d l2=%d | full-batch ms: k1=%.1f k2=%.1f k4a=%.1f k4=%.1f tot=%.1f | "
+            "tc trials (0 none,1 slower,2 mismatch,3 error,4 used): k1=%d [%.3f vs base %.3f ms/elem] k4=%d [%.3f] | "
             "per-elem(B=8) ms: aluK1tot=%.3f tot=%.3f old=%.3f | sms=%d mhz=%.0f ops/clk/SM imadwide=%.1f imad32=%.1f iadd3=%.1f ffma=%.1f mma=%.3f dram=%.0fGB/s | %s",
             (int)f.ok, f.R, f.E, f.nt2, (int)f.fuse4, (int)f.k1_tc, (int)f.k4_tc, (int)f.l2win,
             f.full_k1, f.full_k2, f.full_k4a, f.full_k4b, f.full_total,
+            f.tc1_status, f.tc1_ms, f.tc_base_ms, f.tc4_status, f.tc4_ms,
             f.ms_k1_alu, f.ms_total, f.ms_old, f.b_sms, f.b_mhz, f.b_imadwide, f.b_imad32, f.b_iadd, f.b_ffma, f.b_mma, f.b_dram,
             f.note.c_str());
         s->diag = buf;
