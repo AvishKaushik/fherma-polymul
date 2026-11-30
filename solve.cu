@@ -44,6 +44,7 @@
 // the CPU tests exercise the same indexing, shared-memory use and barriers.
 namespace emu {
 struct uint2 { unsigned x, y; };
+struct uint4 { unsigned x, y, z, w; };
 struct dim3 {
     unsigned x, y, z;
     dim3(unsigned x_ = 1, unsigned y_ = 1, unsigned z_ = 1) : x(x_), y(y_), z(z_) {}
@@ -131,6 +132,7 @@ inline void mma_u8_16832(int* c, unsigned a0, unsigned a1, unsigned a2, unsigned
 }  // namespace emu
 using emu::dim3;
 using emu::uint2;
+using emu::uint4;
 #define threadIdx (emu::tidx)
 #define blockIdx (emu::blk->bid)
 #define blockDim (emu::blk->bdim)
@@ -503,6 +505,7 @@ struct FT {                          // tables, passed to kernels by value
     const u32 *p, *pinv, *r32, *kadd, *invP, *invPs, *nr, *nrs;
     const float* rcp;
     const u32 *psi, *psis, *ipsi, *ipsis;   // [R][N]
+    const u32* tw2;                         // fast path: (psi, psis) interleaved as pairs, [R][N][2]
     const u32 *mtab, *pneg;                 // CRT digits  [R][NDP], [NDP]
     const u32 *qv, *mu;
     const u32* cbT;                          // [4][Rp][224] bytes: byte t of 2^(8e+32) mod p (tensor-core K1)
@@ -511,6 +514,7 @@ struct FT {                          // tables, passed to kernels by value
     u32 delta, W;                            // delta = 2^W - q if it fits in 32 bits and W >= 72, else 0
     // prime subset of this launch: primes [ps, ps+Rs) of R; partial sums live in accb / vacc between subsets
     unsigned ps, Rs, first, last;
+    unsigned k2pf;                           // K2 prefetches the twiddles of the next pass into L2 (1) or not (0)
     unsigned pf1, pf2, pf4, pf1t, pf4t, pf1u; // software pipeline: a block of K1/K2/K4/K1t/K4t/K1u prefetches the data of block (linear id + pf) into L2; 0 = off
     u32* accb;                               // [E][N][L+3] unreduced partial CRT value
     float* vacc;                             // [E][N]      partial sum of y_i / p_i
@@ -1147,40 +1151,79 @@ HD inline unsigned pass_k(unsigned pi, unsigned n8, unsigned r, unsigned npass) 
     return pi < n8 ? 3u : (pi == npass - 1 ? 3u : r);
 }
 
+struct K2Ctx {
+    unsigned N, TILE, S, tau, NT, tid;
+    u32 *sA, *sB, *gA, *gB;
+    const u32 *psi, *psis;            // this prime's twiddles as two arrays (scalar loads)
+    const uint2* tw;                  // ... or as interleaved pairs (w, ws) (vector loads)
+    u32 p, p2, pinv, nr, nrs;
+};
+// Two layouts of the twiddle table: separate arrays psi[k], psis[k] (scalar loads), or interleaved pairs
+// tw[k] = {psi[k], psis[k]} (vector loads).  The twiddles a radix-2^K unit needs are, per stage s, a run of
+// 2^s consecutive entries starting at a multiple of 2^s, so with pairs a unit takes one 8-byte and up to
+// three 16-byte loads instead of 14 scalar ones.  Which one is faster is decided by the autotune.
 template <int K>
-DEV void tw_load(u32* w, u32* ws, const u32* tbl, const u32* tbls, unsigned q0) {
+DEV void tw_run(u32* w, u32* ws, const uint2* tw, unsigned first, bool reversed) {
+    // entries first .. first + 2^K - 1 (aligned to their count); reversed: used in the opposite order
+    constexpr int n = 1 << K;
+    uint2 v[n];
+    if constexpr (n == 1) {
+        v[0] = __ldg(tw + first);
+    } else {
+        const uint4* p4 = reinterpret_cast<const uint4*>(tw + first);
 #pragma unroll
-    for (int s = 0; s < K; ++s)
-#pragma unroll
-        for (int c = 0; c < (1 << s); ++c) {
-            const unsigned idx = (q0 << s) + c;
-            w[(1 << s) - 1 + c] = __ldg(tbl + idx);
-            ws[(1 << s) - 1 + c] = __ldg(tbls + idx);
+        for (int h = 0; h < n / 2; ++h) {
+            const uint4 t = __ldg(p4 + h);
+            v[2 * h].x = t.x; v[2 * h].y = t.y; v[2 * h + 1].x = t.z; v[2 * h + 1].y = t.w;
         }
+    }
+#pragma unroll
+    for (int c = 0; c < n; ++c) {
+        w[c] = v[reversed ? n - 1 - c : c].x;
+        ws[c] = v[reversed ? n - 1 - c : c].y;
+    }
+}
+
+template <int K, bool VEC>
+DEV void tw_load(u32* w, u32* ws, const K2Ctx& c, unsigned q0) {
+    if constexpr (VEC) {
+        tw_run<0>(w, ws, c.tw, q0, false);
+        if constexpr (K >= 2) tw_run<1>(w + 1, ws + 1, c.tw, q0 << 1, false);
+        if constexpr (K >= 3) tw_run<2>(w + 3, ws + 3, c.tw, q0 << 2, false);
+    } else {
+#pragma unroll
+        for (int s = 0; s < K; ++s)
+#pragma unroll
+            for (int cc = 0; cc < (1 << s); ++cc) {
+                const unsigned idx = (q0 << s) + cc;
+                w[(1 << s) - 1 + cc] = __ldg(c.psi + idx);
+                ws[(1 << s) - 1 + cc] = __ldg(c.psis + idx);
+            }
+    }
 }
 
 // Inverse twiddles of a radix-2^K unit, read from the forward table (see bf_gs_f).
 // q0 = M0 + g (first-stage group), M0 = number of groups of the first stage;
 // stage s, sub-group c reads psi[((3*M0 - q0 - 1) << s) + (2^s - 1 - c)].
-template <int K>
-DEV void tw_load_rev(u32* w, u32* ws, const u32* tbl, const u32* tbls, unsigned q0, unsigned M0) {
+template <int K, bool VEC>
+DEV void tw_load_rev(u32* w, u32* ws, const K2Ctx& c, unsigned q0, unsigned M0) {
     const unsigned qr = 3 * M0 - q0 - 1;
+    if constexpr (VEC) {
+        tw_run<0>(w, ws, c.tw, qr, true);
+        if constexpr (K >= 2) tw_run<1>(w + 1, ws + 1, c.tw, qr << 1, true);
+        if constexpr (K >= 3) tw_run<2>(w + 3, ws + 3, c.tw, qr << 2, true);
+    } else {
 #pragma unroll
-    for (int s = 0; s < K; ++s)
+        for (int s = 0; s < K; ++s)
 #pragma unroll
-        for (int c = 0; c < (1 << s); ++c) {
-            const unsigned idx = (qr << s) + ((1u << s) - 1 - c);
-            w[(1 << s) - 1 + c] = __ldg(tbl + idx);
-            ws[(1 << s) - 1 + c] = __ldg(tbls + idx);
-        }
+            for (int cc = 0; cc < (1 << s); ++cc) {
+                const unsigned idx = (qr << s) + ((1u << s) - 1 - cc);
+                w[(1 << s) - 1 + cc] = __ldg(c.psi + idx);
+                ws[(1 << s) - 1 + cc] = __ldg(c.psis + idx);
+            }
+    }
 }
 
-struct K2Ctx {
-    unsigned N, TILE, S, tau, NT, tid;
-    u32 *sA, *sB, *gA, *gB;
-    const u32 *psi, *psis;
-    u32 p, p2, pinv, nr, nrs;
-};
 
 // Unit w of a pass with half-span 2^lt and radix 2^K: elements base + j<<dsh.
 template <int K>
@@ -1194,7 +1237,7 @@ DEV void unit_geo(const K2Ctx& c, unsigned lt, unsigned w, unsigned& base, unsig
 // Forward pass.  from_g: read straight from global; else from shared memory.
 // Result goes to shared memory.  The twiddles of a batch of CH units are loaded
 // first, so their global-memory latency is paid once per batch, not per unit.
-template <int K, int CHM>
+template <int K, int CHM, bool VEC>
 DEV void fwd_pass(const K2Ctx& c, unsigned lt, bool from_g) {
     constexpr int CH = CHM * ((K == 3) ? 1 : (K == 2 ? 2 : 4));
     const unsigned U = c.TILE >> K;
@@ -1206,7 +1249,7 @@ DEV void fwd_pass(const K2Ctx& c, unsigned lt, bool from_g) {
             if (w < U) {
                 unsigned base, dsh, q0;
                 unit_geo<K>(c, lt, w, base, dsh, q0);
-                tw_load<K>(tw[u], tws[u], c.psi, c.psis, q0);
+                tw_load<K, VEC>(tw[u], tws[u], c, q0);
             }
         }
 #pragma unroll
@@ -1234,6 +1277,7 @@ DEV void fwd_pass(const K2Ctx& c, unsigned lt, bool from_g) {
 }
 // Last forward pass + pointwise product + first inverse pass, all in registers.
 // from_g: this is also the first pass; to_g: it is also the last inverse pass.
+template <bool VEC>
 DEV void turn_pass(const K2Ctx& c, unsigned lt, bool from_g, bool to_g) {
     constexpr int K = 3;
     const unsigned U = c.TILE >> K;
@@ -1241,8 +1285,8 @@ DEV void turn_pass(const K2Ctx& c, unsigned lt, bool from_g, bool to_g) {
         unsigned base, dsh, q0;
         unit_geo<K>(c, lt, w, base, dsh, q0);
         u32 tw[(1 << K)], tws[(1 << K)], twr[(1 << K)], twrs[(1 << K)];
-        tw_load<K>(tw, tws, c.psi, c.psis, q0);                          // forward
-        tw_load_rev<K>(twr, twrs, c.psi, c.psis, q0, c.N >> (lt + 1));   // inverse
+        tw_load<K, VEC>(tw, tws, c, q0);                                    // forward
+        tw_load_rev<K, VEC>(twr, twrs, c, q0, c.N >> (lt + 1));           // inverse
         u32 xa[1 << K], xb[1 << K];
         const unsigned P = padi(base), S = (1u << dsh) + ((1u << dsh) >> 3);
 #pragma unroll
@@ -1261,7 +1305,7 @@ DEV void turn_pass(const K2Ctx& c, unsigned lt, bool from_g, bool to_g) {
         }
     }
 }
-template <int K, int CHM>
+template <int K, int CHM, bool VEC>
 DEV void inv_pass(const K2Ctx& c, unsigned lt, bool to_g) {
     constexpr int CH = CHM * ((K == 3) ? 1 : (K == 2 ? 2 : 4));
     const unsigned U = c.TILE >> K;
@@ -1273,7 +1317,7 @@ DEV void inv_pass(const K2Ctx& c, unsigned lt, bool to_g) {
             if (w < U) {
                 unsigned base, dsh, q0;
                 unit_geo<K>(c, lt, w, base, dsh, q0);
-                tw_load_rev<K>(tw[u], tws[u], c.psi, c.psis, q0, c.N >> (lt + 1));
+                tw_load_rev<K, VEC>(tw[u], tws[u], c, q0, c.N >> (lt + 1));
             }
         }
 #pragma unroll
@@ -1296,7 +1340,7 @@ DEV void inv_pass(const K2Ctx& c, unsigned lt, bool to_g) {
 }
 
 // Prefetch (into L2) the twiddles a later pass of this thread will load.
-template <int K>
+template <int K, bool VEC>
 DEV void pf_pass(const K2Ctx& c, unsigned lt, bool inverse) {
     const unsigned U = c.TILE >> K;
     for (unsigned w = c.tid; w < U; w += c.NT) {
@@ -1306,19 +1350,20 @@ DEV void pf_pass(const K2Ctx& c, unsigned lt, bool inverse) {
 #pragma unroll
         for (int s = 0; s < K; ++s) {
             const unsigned idx = qq << s;
-            FH_PREFETCH_L2(c.psi + idx);
-            FH_PREFETCH_L2(c.psis + idx);
+            if constexpr (VEC) { FH_PREFETCH_L2(c.tw + idx); }
+            else { FH_PREFETCH_L2(c.psi + idx); FH_PREFETCH_L2(c.psis + idx); }
         }
     }
 }
+template <bool VEC>
 DEV void pf_dispatch(const K2Ctx& c, unsigned lt, unsigned k, bool inverse) {
-    if (k == 3) pf_pass<3>(c, lt, inverse);
-    else if (k == 2) pf_pass<2>(c, lt, inverse);
-    else pf_pass<1>(c, lt, inverse);
+    if (k == 3) pf_pass<3, VEC>(c, lt, inverse);
+    else if (k == 2) pf_pass<2, VEC>(c, lt, inverse);
+    else pf_pass<1, VEC>(c, lt, inverse);
 }
 
 // grid (E, N/TILE, R), block NT.  In place: the tile of a becomes the product.
-template <unsigned NTB, bool DBG>
+template <unsigned NTB, bool DBG, bool VEC>
 __global__ void __launch_bounds__(NTB, 1)
 k2_ntt(u32* __restrict__ ra, u32* __restrict__ rb, FT T) {
     constexpr int CHM = NTB >= 1024 ? 1 : 2;
@@ -1335,7 +1380,8 @@ k2_ntt(u32* __restrict__ ra, u32* __restrict__ rb, FT T) {
     c.p = T.p[prime]; c.p2 = 2 * c.p; c.pinv = T.pinv[prime];
     c.nr = T.nr[prime]; c.nrs = T.nrs[prime];
     const size_t tb = (size_t)prime * T.N;
-    c.psi = T.psi + tb; c.psis = T.psis + tb;
+    if constexpr (VEC) { c.tw = reinterpret_cast<const uint2*>(T.tw2) + tb; c.psi = nullptr; c.psis = nullptr; }
+    else { c.psi = T.psi + tb; c.psis = T.psis + tb; c.tw = nullptr; }
 
     const unsigned rem = c.S - 3, n8 = rem / 3, r = rem % 3;
     const unsigned npass = n8 + (r ? 1u : 0u) + 1u;
@@ -1345,12 +1391,14 @@ k2_ntt(u32* __restrict__ ra, u32* __restrict__ rb, FT T) {
         const unsigned k = pass_k(pi, n8, r, npass);
         {   // next pass: forward twiddles (and, for the turn pass, the inverse ones too)
             const unsigned kn = pass_k(pi + 1, n8, r, npass);
-            pf_dispatch(c, lt - k, kn, false);
-            if (pi + 2 == npass) pf_dispatch(c, lt - k, kn, true);
+            if (T.k2pf) {
+                pf_dispatch<VEC>(c, lt - k, kn, false);
+                if (pi + 2 == npass) pf_dispatch<VEC>(c, lt - k, kn, true);
+            }
         }
-        if (k == 3) fwd_pass<3, CHM>(c, lt, pi == 0);
-        else if (k == 2) fwd_pass<2, CHM>(c, lt, pi == 0);
-        else fwd_pass<1, CHM>(c, lt, pi == 0);
+        if (k == 3) fwd_pass<3, CHM, VEC>(c, lt, pi == 0);
+        else if (k == 2) fwd_pass<2, CHM, VEC>(c, lt, pi == 0);
+        else fwd_pass<1, CHM, VEC>(c, lt, pi == 0);
         lt -= k;
         __syncthreads();
         if (pi == 0 && !DBG && T.pf2) {   // the tiles of the block that starts one wave from now
@@ -1365,7 +1413,7 @@ k2_ntt(u32* __restrict__ ra, u32* __restrict__ rb, FT T) {
             }
         }
     }
-    turn_pass(c, lt, npass == 1, npass == 1);
+    turn_pass<VEC>(c, lt, npass == 1, npass == 1);
     // inverse passes after the turn, last (largest span) pass writes to global
     for (unsigned pi = npass - 1; pi-- > 0;) {
         const unsigned k = pass_k(pi, n8, r, npass);
@@ -1374,12 +1422,12 @@ k2_ntt(u32* __restrict__ ra, u32* __restrict__ rb, FT T) {
         const unsigned ltp = c.S - 1 - sumk;
         if (pi > 0) {   // the next (smaller-span) inverse pass
             const unsigned kp = pass_k(pi - 1, n8, r, npass);
-            pf_dispatch(c, ltp + kp, kp, true);
+            if (T.k2pf) pf_dispatch<VEC>(c, ltp + kp, kp, true);
         }
         __syncthreads();
-        if (k == 3) inv_pass<3, CHM>(c, ltp, pi == 0);
-        else if (k == 2) inv_pass<2, CHM>(c, ltp, pi == 0);
-        else inv_pass<1, CHM>(c, ltp, pi == 0);
+        if (k == 3) inv_pass<3, CHM, VEC>(c, ltp, pi == 0);
+        else if (k == 2) inv_pass<2, CHM, VEC>(c, ltp, pi == 0);
+        else inv_pass<1, CHM, VEC>(c, ltp, pi == 0);
     }
 }
 
@@ -2092,7 +2140,7 @@ struct FastCtx {
     fast::FT ft{};
     unsigned R = 0, D = 0, ND = 0, NDP = 0, nDT = 0, TILE = 0, tileLog = 0;
     u32 *ra = nullptr, *rb = nullptr, *vbuf = nullptr;
-    unsigned Emax = 8, E = 1, nt2 = 0;
+    unsigned Emax = 16, E = 1, nt2 = 0;
     bool fuse4 = false;      // K4a+K4b fused into one kernel
     bool k1_tc = false;      // tensor-core conversion kernel
     bool k1_u = false;       // tensor-core conversion kernel without staging (takes precedence over k1_tc)
@@ -2101,13 +2149,15 @@ struct FastCtx {
     u32* accb = nullptr;     // [Emax][N][L+3] partial CRT values between subsets
     float* vacc = nullptr;   // [Emax][N]      partial sums of y_i / p_i between subsets
     unsigned Smax = 1;       // largest verified subset count
-    double sweep[4][4] = {};         // full-batch ms for S=1..4 (rows) x E=1,2,4,8 (columns); 0 = not measured
+    double sweep[4][5] = {};         // full-batch ms for S=1..4 (rows) x E=1,2,4,8,16 (columns); 0 = not measured
     double prof_base[3] = {0, 0, 0}; // k1,k2,k4 ms of the best S=1 configuration (full batch)
     double prof_l2[3] = {0, 0, 0};   // k1,k2,k4 ms with every data access redirected to an L2-resident window
     unsigned dbg = 0;                // diagnostics only: use the redirected kernels
     unsigned pf = 0;                 // prefetch mode: 0 off, 1 = one wave ahead, 2 = two waves, 3 = half a wave
     double pfsweep[3] = {0, 0, 0};   // full-batch ms with pf = 1, 2, 3
     double k1sweep[3] = {0, 0, 0};   // full-batch ms with the K1 kernel = ALU, tensor cores, tensor cores v2
+    double k2sweep[2] = {0, 0};      // full-batch ms with the K2 twiddle layout = two arrays, interleaved pairs
+    double k2pfsweep[2] = {0, 0};    // full-batch ms with K2's twiddle prefetch off / on
     unsigned nsm = 0;                // multiprocessors
     unsigned occ[6] = {1, 1, 1, 1, 1, 1};   // resident blocks per multiprocessor of K1, K2, K4, K1t, K4t, K1u
     unsigned pf_dist(int kern) const {   // blocks between a block and the one whose data it prefetches
@@ -2116,13 +2166,17 @@ struct FastCtx {
         const unsigned d = (unsigned)(sc * nsm * occ[kern] + 0.5);
         return d ? d : 1;
     }
+    double vtab[3][2][3] = {};       // per-kernel ms (k1, k2, k4) on the whole batch for K1 = alu|tc|v2 x K4 = fused|tc
     double init_s = 0;               // seconds spent in the full-batch refinement
     unsigned E_base = 0;             // best group size with S=1
     unsigned nsub() const { return Rs0 ? (R + Rs0 - 1) / Rs0 : 1; }
     void set_subsets(unsigned s_) { S = s_ ? s_ : 1; Rs0 = (((R + S - 1) / S) + 3) & ~3u; }   // multiple of 4
     void* stream = nullptr;  // cudaStream_t the fast pipeline runs on
     bool l2win = false;      // twiddle tables pinned in L2 (access policy window)
-    const void* tab_ptr = nullptr; size_t tab_bytes = 0;
+    const void* tab_ptr = nullptr; size_t tab_bytes = 0;     // twiddles as two arrays
+    const void* tab2_ptr = nullptr; size_t tab2_bytes = 0;   // twiddles as interleaved pairs
+    bool k2vec = false;                                       // K2 reads the interleaved pairs with vector loads
+    bool k2pf = true;                                         // K2 prefetches the twiddles of the following pass
     size_t max_window = 0, max_persist = 0;
     // profile of the chosen configuration, milliseconds per batch element
     double ms_k1 = 0, ms_k2 = 0, ms_k4a = 0, ms_k4b = 0, ms_total = 0, ms_old = 0, ms_k1_alu = 0;
@@ -2550,6 +2604,12 @@ void fast_build(State* s, const Big& q, unsigned W) {
     T.kadd = upload(s, vkadd); T.invP = upload(s, vinvP);   T.invPs = upload(s, vinvPs);
     T.nr = upload(s, vnr);     T.nrs = upload(s, vnrs);
     T.rcp = (const float*)upload(s, vrcp);
+    {   // the twiddles of K2 as interleaved pairs (w, ws): tab2[2k] = psi[k], tab2[2k+1] = psis[k]
+        std::vector<u32> tab2((size_t)2 * R * N);
+        for (size_t k = 0; k < (size_t)R * N; ++k) { tab2[2 * k] = psi[k]; tab2[2 * k + 1] = psis[k]; }
+        T.tw2 = upload(s, tab2);
+        x.tab2_ptr = T.tw2; x.tab2_bytes = tab2.size() * sizeof(u32);
+    }
     T.psi = upload(s, tab);    T.psis = T.psi + (size_t)R * N;
     x.tab_ptr = T.psi; x.tab_bytes = tab.size() * sizeof(u32);
     T.mtab = upload(s, mtab);  T.pneg = upload(s, pneg);
@@ -2629,7 +2689,7 @@ void fast_build(State* s, const Big& q, unsigned W) {
     x.nt2 = std::max<unsigned>(1, x.TILE / 16);
     x.accb = (u32*)dmalloc((size_t)x.Emax * N * (L + 3) * sizeof(u32));
     x.vacc = (float*)dmalloc((size_t)x.Emax * N * sizeof(float));
-    T.ps = 0; T.Rs = R; T.first = 1; T.last = 1; T.pf1 = T.pf2 = T.pf4 = T.pf1t = T.pf4t = T.pf1u = 0; T.accb = x.accb; T.vacc = x.vacc;
+    T.ps = 0; T.Rs = R; T.first = 1; T.last = 1; T.pf1 = T.pf2 = T.pf4 = T.pf1t = T.pf4t = T.pf1u = 0; T.k2pf = 1; T.accb = x.accb; T.vacc = x.vacc;
     x.set_subsets(1);
 #ifndef FHERMA_CPU_EMU
     {
@@ -2646,10 +2706,11 @@ void fast_build(State* s, const Big& q, unsigned W) {
     ck(cudaFuncSetAttribute(fast::k1_convert<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1(x)), "smem k1");
     ck(cudaFuncSetAttribute(fast::k1_convert<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1(x)), "smem k1 (cached)");
     if (cudaFuncSetAttribute(fast::k1_convert<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1(x)) != cudaSuccess) cudaGetLastError();
-    ck(cudaFuncSetAttribute(fast::k2_ntt<512, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)), "smem k2");
-    if (cudaFuncSetAttribute(fast::k2_ntt<1024, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)) != cudaSuccess) cudaGetLastError();
-    if (cudaFuncSetAttribute(fast::k2_ntt<512, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)) != cudaSuccess) cudaGetLastError();
-    if (cudaFuncSetAttribute(fast::k2_ntt<1024, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)) != cudaSuccess) cudaGetLastError();
+    ck(cudaFuncSetAttribute(fast::k2_ntt<512, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)), "smem k2");
+#define FX_K2_ATTR(NTB, DBGF, VECF) if (cudaFuncSetAttribute(fast::k2_ntt<NTB, DBGF, VECF>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)) != cudaSuccess) cudaGetLastError()
+    FX_K2_ATTR(1024, false, false); FX_K2_ATTR(512, true, false); FX_K2_ATTR(1024, true, false);
+    FX_K2_ATTR(512, false, true); FX_K2_ATTR(1024, false, true); FX_K2_ATTR(512, true, true); FX_K2_ATTR(1024, true, true);
+#undef FX_K2_ATTR
     ck(cudaFuncSetAttribute(fast::k4b_crt, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k4b(x)), "smem k4b");
     if (cudaFuncSetAttribute(fast::k1t_convert<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1t()) != cudaSuccess) cudaGetLastError();
     if (cudaFuncSetAttribute(fast::k1t_convert<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1t()) != cudaSuccess) cudaGetLastError();
@@ -2665,7 +2726,7 @@ void fast_build(State* s, const Big& q, unsigned W) {
         int nb = 0;
         if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, fast::k1_convert<true, false>, fast::kNW1 * 32, fx_smem_k1(x)) == cudaSuccess && nb > 0) x.occ[0] = (unsigned)nb;
         nb = 0;
-        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, fast::k2_ntt<512, false>, 512, fx_smem_k2(x)) == cudaSuccess && nb > 0) x.occ[1] = (unsigned)nb;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, fast::k2_ntt<512, false, false>, 512, fx_smem_k2(x)) == cudaSuccess && nb > 0) x.occ[1] = (unsigned)nb;
         nb = 0;
         if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, fast::k4_fused<false>, 32 * x.nDT, fx_smem_k4f(x)) == cudaSuccess && nb > 0) x.occ[2] = (unsigned)nb;
         nb = 0;
@@ -2757,7 +2818,7 @@ BenchResult fx_bench() {
 struct Sub { unsigned ps = 0, Rs = 0; bool first = true, last = true; };
 fast::FT fx_ft(const FastCtx& x, const Sub& sb) {
     fast::FT t = x.ft;
-    t.ps = sb.ps; t.Rs = sb.Rs ? sb.Rs : x.R; t.first = sb.first; t.last = sb.last; t.pf1 = x.pf_dist(0); t.pf2 = x.pf_dist(1); t.pf4 = x.pf_dist(2); t.pf1t = x.pf_dist(3); t.pf4t = x.pf_dist(4); t.pf1u = x.pf_dist(5);
+    t.ps = sb.ps; t.Rs = sb.Rs ? sb.Rs : x.R; t.first = sb.first; t.last = sb.last; t.k2pf = x.k2pf ? 1u : 0u; t.pf1 = x.pf_dist(0); t.pf2 = x.pf_dist(1); t.pf4 = x.pf_dist(2); t.pf1t = x.pf_dist(3); t.pf4t = x.pf_dist(4); t.pf1u = x.pf_dist(5);
     t.accb = x.accb; t.vacc = x.vacc;
     return t;
 }
@@ -2810,15 +2871,21 @@ void fx_launch_k2(const FastCtx& x, unsigned E, const Sub& sb) {
     const fast::FT ft = fx_ft(x, sb);
     dim3 grid(E, x.ft.N / x.TILE, ft.Rs);
 #ifdef FHERMA_CPU_EMU
-    emu::launch(grid, dim3(x.nt2), fx_smem_k2(x), [&] { fast::k2_ntt<512, false>(x.ra, x.rb, ft); });
+    if (x.k2vec) emu::launch(grid, dim3(x.nt2), fx_smem_k2(x), [&] { fast::k2_ntt<512, false, true>(x.ra, x.rb, ft); });
+    else emu::launch(grid, dim3(x.nt2), fx_smem_k2(x), [&] { fast::k2_ntt<512, false, false>(x.ra, x.rb, ft); });
 #else
+    const bool big = x.nt2 > 512;
+    cudaStream_t st = (cudaStream_t)x.stream;
+    const size_t sm = fx_smem_k2(x);
+#define FX_K2(NTB, DBGF, VECF) fast::k2_ntt<NTB, DBGF, VECF><<<grid, x.nt2, sm, st>>>(x.ra, x.rb, ft)
     if (x.dbg) {
-        if (x.nt2 > 512) fast::k2_ntt<1024, true><<<grid, x.nt2, fx_smem_k2(x), (cudaStream_t)x.stream>>>(x.ra, x.rb, ft);
-        else fast::k2_ntt<512, true><<<grid, x.nt2, fx_smem_k2(x), (cudaStream_t)x.stream>>>(x.ra, x.rb, ft);
+        if (x.k2vec) { if (big) FX_K2(1024, true, true); else FX_K2(512, true, true); }
+        else         { if (big) FX_K2(1024, true, false); else FX_K2(512, true, false); }
     } else {
-        if (x.nt2 > 512) fast::k2_ntt<1024, false><<<grid, x.nt2, fx_smem_k2(x), (cudaStream_t)x.stream>>>(x.ra, x.rb, ft);
-        else fast::k2_ntt<512, false><<<grid, x.nt2, fx_smem_k2(x), (cudaStream_t)x.stream>>>(x.ra, x.rb, ft);
+        if (x.k2vec) { if (big) FX_K2(1024, false, true); else FX_K2(512, false, true); }
+        else         { if (big) FX_K2(1024, false, false); else FX_K2(512, false, false); }
     }
+#undef FX_K2
     sync_check("fast k2");
 #endif
 }
@@ -2852,10 +2919,11 @@ void fx_set_l2(State* s, bool on) {
     std::memset(&attr, 0, sizeof(attr));
     if (on) {
         if (x.max_window == 0 || x.max_persist == 0) throw std::runtime_error("no L2 persistence support");
-        const size_t win = std::min(x.tab_bytes, x.max_window);
+        const size_t tbytes = x.k2vec ? x.tab2_bytes : x.tab_bytes;
+        const size_t win = std::min(tbytes, x.max_window);
         const size_t aside = std::min(win, x.max_persist);
         ck(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, aside), "L2 set-aside");
-        attr.accessPolicyWindow.base_ptr = const_cast<void*>(x.tab_ptr);
+        attr.accessPolicyWindow.base_ptr = const_cast<void*>(x.k2vec ? x.tab2_ptr : x.tab_ptr);
         attr.accessPolicyWindow.num_bytes = win;
         attr.accessPolicyWindow.hitRatio = std::min(1.0f, (float)aside / (float)win);
         attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
@@ -3248,6 +3316,9 @@ void fast_tune(State* s, unsigned W, unsigned B) {
     if (!fx_matches(s, t, why)) { x.ok = false; x.note = "fused: " + why; free_test_batch(t); return; }
     x.k1_tc = true;
     if (!fx_matches(s, t, why)) { x.ok = false; x.note = "tensor-core k1: " + why; free_test_batch(t); return; }
+    x.k2vec = true;
+    if (!fx_matches(s, t, why)) { x.ok = false; x.note = "k2 vector twiddles: " + why; free_test_batch(t); return; }
+    x.k2vec = false;
     x.k1_tc = false; x.k1_u = true;
     if (!fx_matches(s, t, why)) { x.ok = false; x.note = "tensor-core k1 (v2): " + why; free_test_batch(t); return; }
     x.set_subsets(2);
@@ -3274,10 +3345,10 @@ void fast_refine_full(State* s, unsigned B, unsigned W) {
     FastCtx& x = s->fx;
     if (!x.ok || B < 16) return;
     const auto t_start = std::chrono::steady_clock::now();
-    struct Knobs { unsigned E, nt2, S; bool l2, k1, k4; unsigned pf; bool k1u; };
-    auto cur = [&]() { return Knobs{x.E, x.nt2, x.S, x.l2win, x.k1_tc, x.k4_tc, x.pf, x.k1_u}; };
+    struct Knobs { unsigned E, nt2, S; bool l2, k1, k4; unsigned pf; bool k1u; bool k2v; bool k2p; };
+    auto cur = [&]() { return Knobs{x.E, x.nt2, x.S, x.l2win, x.k1_tc, x.k4_tc, x.pf, x.k1_u, x.k2vec, x.k2pf}; };
     auto apply = [&](const Knobs& k) {
-        x.E = k.E; x.nt2 = k.nt2; x.set_subsets(k.S); x.k1_tc = k.k1; x.k1_u = k.k1u; x.k4_tc = k.k4; x.pf = k.pf;
+        x.E = k.E; x.nt2 = k.nt2; x.set_subsets(k.S); x.k1_tc = k.k1; x.k1_u = k.k1u; x.k4_tc = k.k4; x.pf = k.pf; x.k2vec = k.k2v; x.k2pf = k.k2p;
         if (x.l2win != k.l2) { try { fx_set_l2(s, k.l2); } catch (...) { cudaGetLastError(); } }
     };
     const Knobs k0 = cur();
@@ -3337,14 +3408,14 @@ void fast_refine_full(State* s, unsigned B, unsigned W) {
         auto sweep_se = [&]() {
             struct Cand { double ms; unsigned E, S; };
             std::vector<Cand> cands;
-            const unsigned Es[4] = {1, 2, 4, 8};
+            const unsigned Es[5] = {1, 2, 4, 8, 16};
             const Knobs keep = cur();
             unsigned last_nsub = 0;
             for (unsigned Sv = 1; Sv <= x.Smax && Sv <= 1; ++Sv) {                // subsets cost 10-15 ms each on the device: not swept
                 x.set_subsets(Sv);
                 if (Sv > 1 && x.nsub() == last_nsub) continue;      // same split as the previous S
                 last_nsub = x.nsub();
-                for (int ei = 0; ei < 4; ++ei) {
+                for (int ei = 0; ei < 5; ++ei) {
                     x.E = Es[ei];
                     try {
                         const double m = timeit();
@@ -3409,10 +3480,31 @@ void fast_refine_full(State* s, unsigned B, unsigned W) {
             }
         }
         apply(bestk);
+        {   // twiddle layout of K2: two scalar arrays or interleaved pairs read with vector loads
+            x.k2sweep[bestk.k2v ? 1 : 0] = best;
+            Knobs k = bestk; k.k2v = !k.k2v;
+            apply(k);
+            try {
+                const double m = timeit();
+                x.k2sweep[k.k2v ? 1 : 0] = m;
+                if (m < best * 0.99 && verified()) { best = m; bestk = k; }
+            } catch (const std::exception&) { cudaGetLastError(); }
+            apply(bestk);
+        }
+        {   // does K2's own prefetching of the next pass's twiddles pay for its instructions?
+            Knobs k = bestk; k.k2p = !k.k2p;
+            apply(k);
+            try {
+                const double m = timeit();
+                x.k2pfsweep[k.k2p ? 1 : 0] = m;
+                if (m < best * 0.99) { best = m; bestk = k; }
+            } catch (const std::exception&) { cudaGetLastError(); }
+            apply(bestk);
+        }
         if (!verified()) throw std::runtime_error("refined configuration rejected");
         // the best group size without subsets, for the diagnostic comparison
         unsigned eb = 0; double mb = 1e30;
-        for (int ei = 0; ei < 4; ++ei) if (x.sweep[0][ei] > 0 && x.sweep[0][ei] < mb) { mb = x.sweep[0][ei]; eb = 1u << ei; }
+        for (int ei = 0; ei < 5; ++ei) if (x.sweep[0][ei] > 0 && x.sweep[0][ei] < mb) { mb = x.sweep[0][ei]; eb = 1u << ei; }
         x.E_base = eb;
     } catch (const std::exception&) {
         cudaGetLastError();
@@ -3478,6 +3570,22 @@ void fast_profile_full(State* s, unsigned B) {
                 for (int rep = 0; rep < 2; ++rep) { const double m = fx_time_ms(s, tf, pl); if (m < bl) { bl = m; x.prof_l2[0] = pl[0]; x.prof_l2[1] = pl[1]; x.prof_l2[2] = pl[2] + pl[3]; } }
             } catch (const std::exception&) { cudaGetLastError(); }
             x.dbg = 0;
+        }
+        {   // per-kernel times of every K1 x K4 combination at the final configuration (goes to the log)
+            const bool k1t0 = x.k1_tc, k1u0 = x.k1_u, k40 = x.k4_tc;
+            for (int m1 = 0; m1 < 3; ++m1)
+                for (int m4 = 0; m4 < 2; ++m4) {
+                    x.k1_tc = (m1 == 1); x.k1_u = (m1 == 2); x.k4_tc = (m4 == 1);
+                    try {
+                        double pv[4]; fx_time_ms(s, tf, nullptr);
+                        double bv = 1e30;
+                        for (int rep = 0; rep < 2; ++rep) {
+                            const double m = fx_time_ms(s, tf, pv);
+                            if (m < bv) { bv = m; x.vtab[m1][m4][0] = pv[0]; x.vtab[m1][m4][1] = pv[1]; x.vtab[m1][m4][2] = pv[2] + pv[3]; }
+                        }
+                    } catch (const std::exception&) { cudaGetLastError(); }
+                }
+            x.k1_tc = k1t0; x.k1_u = k1u0; x.k4_tc = k40;
         }
     } catch (const std::exception&) { cudaGetLastError(); }
 #else
@@ -3670,24 +3778,31 @@ void* fherma_init(const fherma::Point& pt) {
         fprintf(stderr, "[polymul] full-batch profile (B=%u, ms): k1=%.2f k2=%.2f k4a=%.2f k4b(or fused k4)=%.2f total=%.2f; tensor-core trials k1=%d k4=%d\n",
                 std::max<unsigned>(1, pt.B), f.full_k1, f.full_k2, f.full_k4a, f.full_k4b, f.full_total, f.tc1_status, f.tc4_status);
     }
-#ifdef POLYMUL_DIAG
-    {   // diagnostic build: abort init and carry the numbers in the error message
+    {   // the numbers of the autotune go to the log of every build; a diagnostic build also fails every case with them
         const FastCtx& f = s->fx;
         char buf[1400];
-        int n = snprintf(buf, sizeof buf, "v7 ok%d E%u S%u nt%u fz%d tc%d%d%d l2%d Sm%u pf%u(%.1f/%.1f/%.1f) o%u%u%u%u%u%u|sw", (int)f.ok, f.E, f.S, f.nt2, (int)f.fuse4,
+        int n = snprintf(buf, sizeof buf, "v8 ok%d E%u S%u nt%u fz%d tc%d%d%d l2%d Sm%u pf%u(%.1f/%.1f/%.1f) o%u%u%u%u%u%u|sw", (int)f.ok, f.E, f.S, f.nt2, (int)f.fuse4,
                          (int)f.k1_tc, (int)f.k1_u, (int)f.k4_tc, (int)f.l2win, f.Smax, f.pf, f.pfsweep[0], f.pfsweep[1], f.pfsweep[2], f.occ[0], f.occ[1], f.occ[2], f.occ[3], f.occ[4], f.occ[5]);
         for (int si = 0; si < 4; ++si) {
-            if (f.sweep[si][0] + f.sweep[si][1] + f.sweep[si][2] + f.sweep[si][3] == 0) continue;
+            if (f.sweep[si][0] + f.sweep[si][1] + f.sweep[si][2] + f.sweep[si][3] + f.sweep[si][4] == 0) continue;
             n += snprintf(buf + n, sizeof buf - n, " S%d:", si + 1);
-            for (int ei = 0; ei < 4; ++ei) n += snprintf(buf + n, sizeof buf - n, ei ? "/%.1f" : "%.1f", f.sweep[si][ei]);
+            for (int ei = 0; ei < 5; ++ei) n += snprintf(buf + n, sizeof buf - n, ei ? "/%.1f" : "%.1f", f.sweep[si][ei]);
         }
-        n += snprintf(buf + n, sizeof buf - n, " K1[%.1f/%.1f/%.1f]", f.k1sweep[0], f.k1sweep[1], f.k1sweep[2]);
+        n += snprintf(buf + n, sizeof buf - n, " K1[%.1f/%.1f/%.1f] K2v%d[%.1f/%.1f] K2pf%d[%.1f/%.1f]", f.k1sweep[0], f.k1sweep[1], f.k1sweep[2], (int)f.k2vec, f.k2sweep[0], f.k2sweep[1], (int)f.k2pf, f.k2pfsweep[0], f.k2pfsweep[1]);
         n += snprintf(buf + n, sizeof buf - n, "|F k1=%.1f k2=%.1f k4=%.1f t=%.1f|b E%u k1=%.1f k2=%.1f k4=%.1f|L2 k1=%.1f k2=%.1f k4=%.1f|i=%.1fs %.20s",
                       f.full_k1, f.full_k2, f.full_k4a + f.full_k4b, f.full_total, f.E_base, f.prof_base[0], f.prof_base[1], f.prof_base[2],
                       f.prof_l2[0], f.prof_l2[1], f.prof_l2[2], f.init_s, f.note.c_str());
+        n += snprintf(buf + n, sizeof buf - n, "|V");
+        static const char* kn1[3] = {"A", "T", "U"};
+        static const char* kn4[2] = {"f", "t"};
+        for (int m1 = 0; m1 < 3; ++m1)
+            for (int m4 = 0; m4 < 2; ++m4)
+                n += snprintf(buf + n, sizeof buf - n, " %s%s=%.1f/%.1f/%.1f", kn1[m1], kn4[m4], f.vtab[m1][m4][0], f.vtab[m1][m4][1], f.vtab[m1][m4][2]);
+        fprintf(stderr, "[polymul] autotune: %s\n", buf);
+#ifdef POLYMUL_DIAG
         s->diag = buf;
-    }
 #endif
+    }
     return s;
 }
 
