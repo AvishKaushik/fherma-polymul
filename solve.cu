@@ -2641,13 +2641,18 @@ void* fherma_init(const fherma::Point& pt) {
     // The fast pipeline is only used if it reproduces the verified one exactly.
     if (fast_supported(N, L, pt.W)) {
         try {
-            {
+            try {   // best effort: a failing calibration must never disable the fast path
                 BenchResult br = fx_bench();
                 FastCtx& f = s->fx;
                 f.b_imadwide = br.imadwide; f.b_imad32 = br.imad32; f.b_iadd = br.iadd; f.b_ffma = br.ffma;
                 f.b_mhz = br.sm_mhz; f.b_dram = br.dram_gbps; f.b_sms = br.sms; f.b_mma = br.mma;
                 fprintf(stderr, "[polymul] device: %d SMs @ %.0f MHz; ops/clk/SM: imad.wide=%.1f imad32=%.1f iadd3=%.1f ffma=%.1f; u8 mma m16n8k32/clk/SM=%.3f; dram copy %.0f GB/s\n",
                         br.sms, br.sm_mhz, br.imadwide, br.imad32, br.iadd, br.ffma, br.mma, br.dram_gbps);
+            } catch (const std::exception& ex) {
+                fprintf(stderr, "[polymul] calibration skipped: %s\n", ex.what());
+#ifndef FHERMA_CPU_EMU
+                cudaGetLastError();
+#endif
             }
             fast_build(s, q, pt.W);
             fast_tune(s, pt.W, std::max<unsigned>(1, pt.B));
