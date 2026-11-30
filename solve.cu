@@ -1775,6 +1775,7 @@ struct FastCtx {
     size_t max_window = 0, max_persist = 0;
     // profile of the chosen configuration, milliseconds per batch element
     double ms_k1 = 0, ms_k2 = 0, ms_k4a = 0, ms_k4b = 0, ms_total = 0, ms_old = 0, ms_k1_alu = 0;
+    double full_k1 = 0, full_k2 = 0, full_k4a = 0, full_k4b = 0, full_total = 0;   // whole batch, ms
     // device calibration (ops per clock per SM; SM clock in MHz; DRAM copy GB/s)
     double b_imadwide = 0, b_imad32 = 0, b_iadd = 0, b_ffma = 0, b_mhz = 0, b_dram = 0, b_mma = 0;
     int b_sms = 0;
@@ -1805,6 +1806,7 @@ struct State {
     FastCtx fx;
     std::vector<u32> qlimbs;
     unsigned W = 0;
+    std::string diag;        // diagnostic build: reported through the failure of every case
     void join_bg() { if (bg.joinable()) bg.join(); }
 };
 
@@ -2703,6 +2705,48 @@ void fast_tune(State* s, unsigned W, unsigned B) {
     free_test_batch(t);
 }
 
+// The chosen configuration on the whole batch (the autotune batch is much smaller),
+// measured per kernel; the result goes to the log and to the metrics.
+void fast_profile_full(State* s, unsigned B) {
+#ifndef FHERMA_CPU_EMU
+    FastCtx& x = s->fx;
+    if (!x.ok || B < 8) return;
+    try {
+        const size_t per = (size_t)s->N * s->L;
+        // fill the input buffers with the (random) test pattern so that timings are data-realistic
+        std::vector<u32> pat(8 * per);
+        u64 st = 0x243F6A8885A308D3ull;
+        const unsigned topbits = s->W - 32 * (s->L - 1);
+        const u32 topmask = (1u << (topbits - 1)) - 1;
+        for (size_t i = 0; i < pat.size(); ++i) {
+            st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+            pat[i] = (u32)(st >> 16);
+            if (i % s->L == s->L - 1) pat[i] &= topmask;
+        }
+        u32* tmp = (u32*)dmalloc(pat.size() * sizeof(u32));
+        h2d(tmp, pat.data(), pat.size() * sizeof(u32));
+        for (size_t e0 = 0; e0 < B; e0 += 8) {
+            const size_t cnt = std::min<size_t>(8, B - e0);
+            ck(cudaMemcpy(s->d_a + e0 * per, tmp, cnt * per * sizeof(u32), cudaMemcpyDeviceToDevice), "fill a");
+            ck(cudaMemcpy(s->d_b + e0 * per, tmp, cnt * per * sizeof(u32), cudaMemcpyDeviceToDevice), "fill b");
+        }
+        dfree(tmp);
+        TestBatch tf;
+        tf.a = s->d_a; tf.b = s->d_b; tf.c1 = s->d_c; tf.B = B; tf.per = per;
+        double parts[4] = {0, 0, 0, 0};
+        fx_time_ms(s, tf, nullptr);                       // warm
+        double best = 1e30;
+        for (int rep = 0; rep < 2; ++rep) {
+            double pp[4]; const double m = fx_time_ms(s, tf, pp);
+            if (m < best) { best = m; for (int k = 0; k < 4; ++k) parts[k] = pp[k]; }
+        }
+        x.full_k1 = parts[0]; x.full_k2 = parts[1]; x.full_k4a = parts[2]; x.full_k4b = parts[3]; x.full_total = best;
+    } catch (const std::exception&) { cudaGetLastError(); }
+#else
+    (void)s; (void)B;
+#endif
+}
+
 }  // namespace
 
 // ================================================================== API
@@ -2868,6 +2912,7 @@ void* fherma_init(const fherma::Point& pt) {
             }
             fast_build(s, q, pt.W);
             fast_tune(s, pt.W, std::max<unsigned>(1, pt.B));
+            fast_profile_full(s, std::max<unsigned>(1, pt.B));
         } catch (const std::exception& ex) {
             s->fx.ok = false;
             s->fx.note = ex.what();
@@ -2881,6 +2926,25 @@ void* fherma_init(const fherma::Point& pt) {
     if (!s->fx.ok) fprintf(stderr, "[polymul] fast path off: %s\n", s->fx.note.c_str());
     else fprintf(stderr, "[polymul] fast path on: R=%u E=%u k2_threads=%u fused_k4=%d tensor_k1=%d tensor_k4=%d l2win=%d  ms/elem: k1=%.3f k2=%.3f k4a=%.3f k4b=%.3f total=%.3f (alu-k1 total %.3f, old pipeline %.3f)\n",
                  s->fx.R, s->fx.E, s->fx.nt2, (int)s->fx.fuse4, (int)s->fx.k1_tc, (int)s->fx.k4_tc, (int)s->fx.l2win, s->fx.ms_k1, s->fx.ms_k2, s->fx.ms_k4a, s->fx.ms_k4b, s->fx.ms_total, s->fx.ms_k1_alu, s->fx.ms_old);
+    {
+        const FastCtx& f = s->fx;
+        fprintf(stderr, "[polymul] full-batch profile (B=%u, ms): k1=%.2f k2=%.2f k4a=%.2f k4b(or fused k4)=%.2f total=%.2f\n",
+                std::max<unsigned>(1, pt.B), f.full_k1, f.full_k2, f.full_k4a, f.full_k4b, f.full_total);
+    }
+#ifdef POLYMUL_DIAG
+    {   // diagnostic build: abort init and carry the numbers in the error message
+        const FastCtx& f = s->fx;
+        char buf[900];
+        snprintf(buf, sizeof buf,
+            "DIAG fast=%d R=%u E=%u nt2=%u fusedK4=%d tcK1=%d tcK4=%d l2=%d | full-batch ms: k1=%.1f k2=%.1f k4a=%.1f k4=%.1f tot=%.1f | "
+            "per-elem(B=8) ms: aluK1tot=%.3f tot=%.3f old=%.3f | sms=%d mhz=%.0f ops/clk/SM imadwide=%.1f imad32=%.1f iadd3=%.1f ffma=%.1f mma=%.3f dram=%.0fGB/s | %s",
+            (int)f.ok, f.R, f.E, f.nt2, (int)f.fuse4, (int)f.k1_tc, (int)f.k4_tc, (int)f.l2win,
+            f.full_k1, f.full_k2, f.full_k4a, f.full_k4b, f.full_total,
+            f.ms_k1_alu, f.ms_total, f.ms_old, f.b_sms, f.b_mhz, f.b_imadwide, f.b_imad32, f.b_iadd, f.b_ffma, f.b_mma, f.b_dram,
+            f.note.c_str());
+        s->diag = buf;
+    }
+#endif
     return s;
 }
 
@@ -2908,6 +2972,7 @@ void fherma_h2d(void* state, const fherma::Inputs& in) {
 // The answer stays on the device; fherma_d2h brings it back.
 fherma::Outputs fherma_run(void* state, const fherma::Inputs& in) {
     State* s = static_cast<State*>(state);
+    if (!s->diag.empty()) throw std::runtime_error(s->diag);   // diagnostic build only
     const bool inline_io = !s->external;
     if (inline_io) load_inputs(s, in);
     s->external = false;   // must be set again by the next fherma_h2d
@@ -2967,6 +3032,11 @@ std::vector<std::pair<std::string, double>> fherma_metrics(void* state) {
     const FastCtx& x = s->fx;
     std::vector<std::pair<std::string, double>> m;
     m.emplace_back("fast_path", x.ok ? 1.0 : 0.0);
+    m.emplace_back("full_batch_ms_k1", x.full_k1);
+    m.emplace_back("full_batch_ms_k2", x.full_k2);
+    m.emplace_back("full_batch_ms_k4a", x.full_k4a);
+    m.emplace_back("full_batch_ms_k4", x.full_k4b);
+    m.emplace_back("full_batch_ms_total", x.full_total);
     m.emplace_back("dev_sms", (double)x.b_sms);
     m.emplace_back("dev_sm_mhz", x.b_mhz);
     m.emplace_back("ops_clk_sm_imad_wide", x.b_imadwide);
