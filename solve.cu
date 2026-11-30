@@ -33,6 +33,7 @@
 #ifdef FHERMA_CPU_EMU
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #define HD
 #define DEV inline
@@ -47,9 +48,22 @@ struct dim3 {
     unsigned x, y, z;
     dim3(unsigned x_ = 1, unsigned y_ = 1, unsigned z_ = 1) : x(x_), y(y_), z(z_) {}
 };
+struct Warp {                                   // per-warp barrier and fragment exchange
+    std::mutex m;
+    std::condition_variable cv;
+    unsigned n = 0, arrived = 0, gen = 0;
+    unsigned frag[32][6];
+    void sync() {
+        std::unique_lock<std::mutex> lk(m);
+        const unsigned g = gen;
+        if (++arrived == n) { arrived = 0; ++gen; cv.notify_all(); }
+        else cv.wait(lk, [&] { return gen != g; });
+    }
+};
 struct Block {
     dim3 bid, bdim, gdim;
     std::vector<unsigned char> smem;
+    std::vector<std::unique_ptr<Warp>> warps;
     std::mutex m;
     std::condition_variable cv;
     unsigned n = 0, arrived = 0, gen = 0;
@@ -70,6 +84,10 @@ inline void launch(dim3 grid, dim3 block, size_t smem, const std::function<void(
                 b.bid = dim3(x, y, z); b.bdim = block; b.gdim = grid;
                 b.n = block.x * block.y * block.z;
                 b.smem.assign(smem + 64, 0);
+                for (unsigned w = 0; w * 32 < b.n; ++w) {
+                    b.warps.emplace_back(new Warp());
+                    b.warps.back()->n = std::min(32u, b.n - 32 * w);
+                }
                 std::vector<std::thread> th;
                 for (unsigned t = 0; t < b.n; ++t)
                     th.emplace_back([&, t] {
@@ -80,6 +98,36 @@ inline void launch(dim3 grid, dim3 block, size_t smem, const std::function<void(
                 for (auto& h : th) h.join();
             }
 }
+inline void warp_sync() { blk->warps[tidx.x / 32]->sync(); }
+// mma.sync.aligned.m16n8k32.row.col.s32.u8.u8.s32 on the documented fragment layout:
+//   a0,a1,a2,a3 : A[g][4t..4t+3], A[g+8][4t..], A[g][16+4t..], A[g+8][16+4t..]
+//   b0,b1       : B[4t..4t+3][g], B[16+4t..16+4t+3][g]
+//   c0..c3      : C[g][2t], C[g][2t+1], C[g+8][2t], C[g+8][2t+1]       (g = lane/4, t = lane%4)
+inline void mma_u8_16832(int* c, unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    Warp& w = *blk->warps[tidx.x / 32];
+    const unsigned lane = tidx.x & 31, g = lane >> 2, t = lane & 3;
+    w.frag[lane][0] = a0; w.frag[lane][1] = a1; w.frag[lane][2] = a2;
+    w.frag[lane][3] = a3; w.frag[lane][4] = b0; w.frag[lane][5] = b1;
+    w.sync();
+    auto A = [&](unsigned row, unsigned k) -> unsigned {        // element A[row][k]
+        const unsigned gg = row & 7, hi = row >> 3, kk = k & 15, k2 = k >> 4, tt = kk >> 2, i = kk & 3;
+        const unsigned reg = (k2 ? 2u : 0u) + hi;
+        return (w.frag[gg * 4 + tt][reg] >> (8 * i)) & 255u;
+    };
+    auto Bm = [&](unsigned k, unsigned col) -> unsigned {       // element B[k][col]
+        const unsigned kk = k & 15, k2 = k >> 4, tt = kk >> 2, i = kk & 3;
+        return (w.frag[col * 4 + tt][4 + k2] >> (8 * i)) & 255u;
+    };
+    int d[4];
+    for (int q = 0; q < 4; ++q) {
+        const unsigned row = g + 8 * (q >> 1), col = 2 * t + (q & 1);
+        int acc = c[q];
+        for (unsigned k = 0; k < 32; ++k) acc += (int)(A(row, k) * Bm(k, col));
+        d[q] = acc;
+    }
+    w.sync();
+    for (int q = 0; q < 4; ++q) c[q] = d[q];
+}
 }  // namespace emu
 using emu::dim3;
 using emu::uint2;
@@ -88,6 +136,7 @@ using emu::uint2;
 #define blockDim (emu::blk->bdim)
 #define gridDim (emu::blk->gdim)
 #define __syncthreads() emu::blk->sync()
+#define __syncwarp() emu::warp_sync()
 #define __global__
 #define __constant__ static
 #define __launch_bounds__(...)
@@ -454,7 +503,8 @@ struct FT {                          // tables, passed to kernels by value
     const u32 *psi, *psis, *ipsi, *ipsis;   // [R][N]
     const u32 *mtab, *pneg;                 // CRT digits  [R][NDP], [NDP]
     const u32 *qv, *mu;
-    unsigned N, R, L, D, ND, NDP, TILE, tileLog;
+    const u32* cbT;                          // [4][Rp][224] bytes: byte t of 2^(8e+32) mod p (tensor-core K1)
+    unsigned N, R, L, D, ND, NDP, TILE, tileLog, Rp;
 };
 
 __constant__ u32 c_conv[128 * 64];   // [prime][digit] = 2^(28 d + 32) mod p
@@ -734,6 +784,126 @@ k1_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
 #pragma unroll
             for (int j = 0; j < 8; ++j) o[(size_t)j * TILE] = r[j];
         }
+    }
+}
+
+
+// ------------------------------------------------------------- K1, tensor cores
+// The same job as k1_convert, as an int8 matrix product.  The limbs ARE a byte
+// matrix A[coef][e] (e < 4L); with c'[e][i] = 2^(8e+32) mod p_i split into its four
+// bytes cb_t, S_t = sum_e A[.][e] * cb_t[e][i] (exact in int32) and
+// sum_t 2^(8t) S_t  ==  x * 2^32  (mod p_i), which reduce_acc turns into x mod p_i.
+// A block converts 16 groups (128 coefficients, row = j*16 + gl); each warp owns
+// one octet of primes and runs m16n8k32 u8 MMAs over k = 224 bytes.
+constexpr unsigned kNW1T = 15;       // warps per block (one octet of 8 primes each)
+constexpr unsigned kRowsT = 128;     // coefficients per block
+constexpr unsigned kApitch = 60;     // words per A row (240 B): conflict-free fragment loads
+constexpr unsigned kRsPitch = 132;   // words per staged prime column: conflict-free stores
+
+DEV void mma_u8(int* c, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+#ifdef FHERMA_CPU_EMU
+    emu::mma_u8_16832(c, a0, a1, a2, a3, b0, b1);
+#else
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.u8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+
+__global__ void __launch_bounds__(kNW1T * 32, 1)
+k1t_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
+            u32* __restrict__ ra, u32* __restrict__ rb, FT T, size_t elem0) {
+    DYN_SMEM(u32, sm);
+    const unsigned N = T.N, L = T.L, R = T.R, TILE = T.TILE, Rp = T.Rp;
+    const unsigned tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    const unsigned k0 = blockIdx.x * 16;
+    const size_t e = blockIdx.y;
+    const bool opb = blockIdx.z != 0;
+    const u32* limbs = (opb ? lb : la) + (elem0 + e) * (size_t)N * L;
+    u32* res = (opb ? rb : ra) + e * (size_t)R * N;
+    u32* A = sm;                                                   // [128][kApitch]
+    u32* Rs = sm + kRowsT * kApitch + wid * (8 * kRsPitch);        // this warp's [8][kRsPitch]
+
+    for (unsigned row = wid; row < kRowsT; row += kNW1T) {          // phase A: limb bytes of 128 coefficients
+        const unsigned j = row >> 4, gl = row & 15;
+        const u32* src = limbs + (size_t)(k0 + gl + (size_t)j * TILE) * L;
+        u32* dst = A + row * kApitch;
+        for (unsigned w = lane; w < kApitch; w += 32) dst[w] = (w < L) ? __ldcs(src + w) : 0u;
+    }
+    __syncthreads();
+
+    const unsigned g = lane >> 2, c4 = lane & 3;
+    const unsigned nks = (4 * L + 31) / 32;                         // k-steps of 32 bytes (<= 7)
+    const unsigned nOct = Rp >> 3;
+    for (unsigned o = wid; o < nOct; o += kNW1T) {
+        // B fragments of this octet: column n = g is prime o*8+g
+        u32 bf[4][7][2];
+        {
+            const unsigned pr = o * 8 + g;
+#pragma unroll
+            for (int t = 0; t < 4; ++t)
+#pragma unroll
+                for (int ks = 0; ks < 7; ++ks) {
+                    const u32* bp = T.cbT + (size_t)(t * Rp + pr) * 56 + ks * 8 + c4;
+                    bf[t][ks][0] = ks < (int)nks ? __ldg(bp) : 0u;
+                    bf[t][ks][1] = ks < (int)nks ? __ldg(bp + 4) : 0u;
+                }
+        }
+        u32 pq[2], pinvq[2], r32q[2];                              // constants of this thread's two columns
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const unsigned pc = o * 8 + 2 * c4 + h;
+            const bool ok = pc < R;
+            pq[h] = ok ? c_prime[pc].p : 3u;
+            pinvq[h] = ok ? c_prime[pc].pinv : 1u;
+            r32q[h] = ok ? c_prime[pc].r32 : 1u;
+        }
+#pragma unroll 1
+        for (unsigned m = 0; m < kRowsT / 16; ++m) {
+            int acc[4][4];
+#pragma unroll
+            for (int t = 0; t < 4; ++t)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) acc[t][q] = 0;
+            const u32* ar = A + (m * 16 + g) * kApitch + c4;
+#pragma unroll
+            for (int ks = 0; ks < 7; ++ks) {
+                if (ks >= (int)nks) break;
+                const u32 a0 = ar[ks * 8], a1 = ar[8 * kApitch + ks * 8];
+                const u32 a2 = ar[ks * 8 + 4], a3 = ar[8 * kApitch + ks * 8 + 4];
+#pragma unroll
+                for (int t = 0; t < 4; ++t) mma_u8(acc[t], a0, a1, a2, a3, bf[t][ks][0], bf[t][ks][1]);
+            }
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const unsigned row = m * 16 + g + ((q >> 1) << 3), col = 2 * c4 + (q & 1);
+                const u64 sum = (u64)(u32)acc[0][q] + ((u64)(u32)acc[1][q] << 8) +
+                                ((u64)(u32)acc[2][q] << 16) + ((u64)(u32)acc[3][q] << 24);
+                Rs[col * kRsPitch + row] = reduce_acc(sum, pq[q & 1], pinvq[q & 1], r32q[q & 1]);
+            }
+        }
+        __syncwarp();
+        // radix-8 forward stages for the 8 primes x 16 groups of this octet
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const unsigned task = lane + 32u * it;
+            const unsigned col = task >> 4, gl = task & 15;
+            const unsigned prime = o * 8 + col;
+            if (prime < R) {
+                u32 r[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) r[j] = Rs[col * kRsPitch + j * 16 + gl];
+                const u32 p = c_prime[prime].p;
+                u32 w[7], ws[7];
+#pragma unroll
+                for (int i = 0; i < 7; ++i) { w[i] = c_prime[prime].tw[i]; ws[i] = c_prime[prime].tw[7 + i]; }
+                net_fwd<3>(r, w, ws, p, 2 * p);
+                u32* o2 = res + (size_t)prime * N + k0 + gl;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) o2[(size_t)j * TILE] = r[j];
+            }
+        }
+        __syncwarp();
     }
 }
 
@@ -1401,12 +1571,13 @@ struct FastCtx {
     u32 *ra = nullptr, *rb = nullptr, *vbuf = nullptr;
     unsigned Emax = 4, E = 1, nt2 = 0;
     bool fuse4 = false;      // K4a+K4b fused into one kernel
+    bool k1_tc = false;      // tensor-core conversion kernel
     void* stream = nullptr;  // cudaStream_t the fast pipeline runs on
     bool l2win = false;      // twiddle tables pinned in L2 (access policy window)
     const void* tab_ptr = nullptr; size_t tab_bytes = 0;
     size_t max_window = 0, max_persist = 0;
     // profile of the chosen configuration, milliseconds per batch element
-    double ms_k1 = 0, ms_k2 = 0, ms_k4a = 0, ms_k4b = 0, ms_total = 0, ms_old = 0;
+    double ms_k1 = 0, ms_k2 = 0, ms_k4a = 0, ms_k4b = 0, ms_total = 0, ms_old = 0, ms_k1_alu = 0;
     // device calibration (ops per clock per SM; SM clock in MHz; DRAM copy GB/s)
     double b_imadwide = 0, b_imad32 = 0, b_iadd = 0, b_ffma = 0, b_mhz = 0, b_dram = 0, b_mma = 0;
     int b_sms = 0;
@@ -1695,6 +1866,7 @@ void fx_copy_prime(const std::vector<fast::PrimeC>& v) {
 #endif
 
 size_t fx_smem_k1(const FastCtx& x) { return ((size_t)32 * fast::kLstage + (size_t)8 * ((x.D + 3) & ~3u) * 32) * 4; }
+size_t fx_smem_k1t() { return ((size_t)fast::kRowsT * fast::kApitch + (size_t)fast::kNW1T * 8 * fast::kRsPitch) * 4; }
 size_t fx_smem_k2(const FastCtx& x) { return 2 * ((size_t)x.TILE + (x.TILE >> 3) + 8) * 4; }
 size_t fx_smem_k4f(const FastCtx& x) {
     const size_t RS = x.NDP | 1u;
@@ -1826,6 +1998,20 @@ void fast_build(State* s, const Big& q, unsigned W) {
     T.N = N; T.R = R; T.L = L; T.D = x.D; T.ND = x.ND; T.NDP = x.NDP;
     T.TILE = x.TILE; T.tileLog = x.tileLog;
     fx_copy_const(conv);
+    {   // tensor-core K1: byte t of 2^(8e+32) mod p, e < 4L, as a [4][Rp][224]-byte table
+        const unsigned Rp = (R + 7) & ~7u;
+        std::vector<u32> cb((size_t)4 * Rp * 56, 0);
+        for (unsigned i = 0; i < R; ++i)
+            for (unsigned e = 0; e < 4 * L; ++e) {
+                const u32 v = (u32)powmod(2, 8ull * e + 32, primes[i]);
+                for (unsigned t = 0; t < 4; ++t) {
+                    const size_t byte = ((size_t)t * Rp + i) * 224 + e;
+                    cb[byte >> 2] |= ((v >> (8 * t)) & 255u) << (8 * (byte & 3));
+                }
+            }
+        T.cbT = upload(s, cb);
+        T.Rp = Rp;
+    }
     {
         std::vector<fast::PrimeC> pc(128);
         std::memset(pc.data(), 0, pc.size() * sizeof(fast::PrimeC));
@@ -1865,6 +2051,7 @@ void fast_build(State* s, const Big& q, unsigned W) {
     ck(cudaFuncSetAttribute(fast::k1_convert, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1(x)), "smem k1");
     ck(cudaFuncSetAttribute(fast::k2_ntt, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)), "smem k2");
     ck(cudaFuncSetAttribute(fast::k4b_crt, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k4b(x)), "smem k4b");
+    if (cudaFuncSetAttribute(fast::k1t_convert, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1t()) != cudaSuccess) cudaGetLastError();
     ck(cudaFuncSetAttribute(fast::k4_fused, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k4f(x)), "smem k4f");
 #endif
     x.built = true;
@@ -1953,6 +2140,19 @@ void fx_launch_k1(const FastCtx& x, const u32* a, const u32* b, size_t elem0, un
     sync_check("fast k1");
 #endif
 }
+void fx_launch_k1t(const FastCtx& x, const u32* a, const u32* b, size_t elem0, unsigned E) {
+    dim3 grid(x.TILE / 16, E, 2);
+#ifdef FHERMA_CPU_EMU
+    emu::launch(grid, dim3(fast::kNW1T * 32), fx_smem_k1t(),
+                [&] { fast::k1t_convert(a, b, x.ra, x.rb, x.ft, elem0); });
+#else
+    fast::k1t_convert<<<grid, fast::kNW1T * 32, fx_smem_k1t(), (cudaStream_t)x.stream>>>(a, b, x.ra, x.rb, x.ft, elem0);
+    sync_check("fast k1t");
+#endif
+}
+void fx_launch_k1x(const FastCtx& x, const u32* a, const u32* b, size_t elem0, unsigned E) {
+    if (x.k1_tc) fx_launch_k1t(x, a, b, elem0, E); else fx_launch_k1(x, a, b, elem0, E);
+}
 void fx_launch_k2(const FastCtx& x, unsigned E) {
     dim3 grid(E, x.ft.N / x.TILE, x.R);
 #ifdef FHERMA_CPU_EMU
@@ -2024,7 +2224,7 @@ void run_fast(State* s, const u32* a, const u32* b, u32* c, size_t B) {
     FastCtx& x = s->fx;
     for (size_t e0 = 0; e0 < B; e0 += x.E) {
         const unsigned E = (unsigned)std::min<size_t>(x.E, B - e0);
-        fx_launch_k1(x, a + e0 * (size_t)s->N * s->L, b + e0 * (size_t)s->N * s->L, 0, E);
+        fx_launch_k1x(x, a + e0 * (size_t)s->N * s->L, b + e0 * (size_t)s->N * s->L, 0, E);
         fx_launch_k2(x, E);
         if (x.fuse4) {
             fx_launch_k4f(x, c + e0 * (size_t)s->N * s->L, 0, E);
@@ -2120,7 +2320,7 @@ double fx_time_ms(State* s, const TestBatch& t, double* parts) {
     for (size_t e0 = 0; e0 < t.B; e0 += x.E) {
         const unsigned E = (unsigned)std::min<size_t>(x.E, t.B - e0);
         ck(cudaEventRecord(ev[0], st), "rec");
-        fx_launch_k1(x, t.a + e0 * per, t.b + e0 * per, 0, E);
+        fx_launch_k1x(x, t.a + e0 * per, t.b + e0 * per, 0, E);
         ck(cudaEventRecord(ev[1], st), "rec");
         fx_launch_k2(x, E);
         ck(cudaEventRecord(ev[2], st), "rec");
@@ -2204,6 +2404,20 @@ void fast_tune(State* s, unsigned W, unsigned B) {
         if (fx_matches(s, t, w2)) chosen = true; else why = w2;
     }
     if (!chosen) { x.ok = false; x.note = why.empty() ? "no valid fast configuration" : why; free_test_batch(t); return; }
+    {   // tensor-core conversion: kept only if it is faster and reproduces the verified result
+        x.k1_tc = false;
+        double m0 = 1e30;
+        for (int rep = 0; rep < 3; ++rep) m0 = std::min(m0, fx_time_ms(s, t, nullptr));
+        x.k1_tc = true;
+        try {
+            fx_time_ms(s, t, nullptr);
+            double m1 = 1e30;
+            for (int rep = 0; rep < 3; ++rep) m1 = std::min(m1, fx_time_ms(s, t, nullptr));
+            std::string w3;
+            if (!(m1 < m0 * 0.98 && fx_matches(s, t, w3))) x.k1_tc = false;
+        } catch (const std::exception&) { cudaGetLastError(); x.k1_tc = false; }
+        x.ms_k1_alu = m0 / t.B;
+    }
     double parts[4] = {0, 0, 0, 0};
     double tot = 1e30;
     for (int rep = 0; rep < 3; ++rep) {
@@ -2238,6 +2452,8 @@ void fast_tune(State* s, unsigned W, unsigned B) {
     // emulation: also check the fused kernel against the verified pipeline
     x.fuse4 = true;
     if (!fx_matches(s, t, why)) { x.ok = false; x.note = "fused: " + why; free_test_batch(t); return; }
+    x.k1_tc = true;
+    if (!fx_matches(s, t, why)) { x.ok = false; x.note = "tensor-core k1: " + why; free_test_batch(t); return; }
 #endif
     free_test_batch(t);
 }
@@ -2413,8 +2629,8 @@ void* fherma_init(const fherma::Point& pt) {
         s->fx.note = "shape not supported by the fast path";
     }
     if (!s->fx.ok) fprintf(stderr, "[polymul] fast path off: %s\n", s->fx.note.c_str());
-    else fprintf(stderr, "[polymul] fast path on: R=%u E=%u k2_threads=%u  ms/elem: k1=%.3f k2=%.3f k4a=%.3f k4b=%.3f total=%.3f (old pipeline %.3f)\n",
-                 s->fx.R, s->fx.E, s->fx.nt2, s->fx.ms_k1, s->fx.ms_k2, s->fx.ms_k4a, s->fx.ms_k4b, s->fx.ms_total, s->fx.ms_old);
+    else fprintf(stderr, "[polymul] fast path on: R=%u E=%u k2_threads=%u fused_k4=%d tensor_k1=%d l2win=%d  ms/elem: k1=%.3f k2=%.3f k4a=%.3f k4b=%.3f total=%.3f (alu-k1 total %.3f, old pipeline %.3f)\n",
+                 s->fx.R, s->fx.E, s->fx.nt2, (int)s->fx.fuse4, (int)s->fx.k1_tc, (int)s->fx.l2win, s->fx.ms_k1, s->fx.ms_k2, s->fx.ms_k4a, s->fx.ms_k4b, s->fx.ms_total, s->fx.ms_k1_alu, s->fx.ms_old);
     return s;
 }
 
@@ -2518,6 +2734,8 @@ std::vector<std::pair<std::string, double>> fherma_metrics(void* state) {
     m.emplace_back("rns_primes", (double)x.R);
     m.emplace_back("elems_per_launch", (double)x.E);
     m.emplace_back("k4_fused", x.fuse4 ? 1.0 : 0.0);
+    m.emplace_back("k1_tensor_core", x.k1_tc ? 1.0 : 0.0);
+    m.emplace_back("ms_per_elem_total_with_alu_k1", x.ms_k1_alu);
     m.emplace_back("l2_window", x.l2win ? 1.0 : 0.0);
     m.emplace_back("k2_threads", (double)x.nt2);
     m.emplace_back("ms_per_elem_k1_convert", x.ms_k1);
