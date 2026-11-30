@@ -514,6 +514,7 @@ struct FT {                          // tables, passed to kernels by value
     u32 delta, W;                            // delta = 2^W - q if it fits in 32 bits and W >= 72, else 0
     // prime subset of this launch: primes [ps, ps+Rs) of R; partial sums live in accb / vacc between subsets
     unsigned ps, Rs, first, last;
+    unsigned k2fix;                          // K2 uses the compile-time specialised schedule for the production sizes
     unsigned k2r16;                          // K2 uses a radix-16 pass where it would otherwise need a pass of radix 2 or 4
     unsigned k2pf;                           // K2 prefetches the twiddles of the next pass into L2 (1) or not (0)
     unsigned pf1, pf2, pf4, pf1t, pf4t, pf1u; // software pipeline: a block of K1/K2/K4/K1t/K4t/K1u prefetches the data of block (linear id + pf) into L2; 0 = off
@@ -1371,8 +1372,79 @@ DEV void pf_dispatch(const K2Ctx& c, unsigned lt, unsigned k, bool inverse) {
     else pf_pass<1, VEC>(c, lt, inverse);
 }
 
+// One forward pass of the schedule (pass pi, radix by pass_k), with the prefetch of the next pass's twiddles
+// and of the data of the block one wave later; lt (half-span of the next stage, log2) advances.
+template <bool VEC, int CHM, bool DBG>
+DEV void k2_fwd_step(K2Ctx& c, const FT& T, u32* ra, u32* rb, unsigned pi, unsigned n4, unsigned n8, unsigned r,
+                     unsigned npass, unsigned& lt) {
+    const unsigned k = pass_k(pi, n4, n8, r, npass);
+    {   // next pass: forward twiddles (and, for the turn pass, the inverse ones too)
+        const unsigned kn = pass_k(pi + 1, n4, n8, r, npass);
+        if (T.k2pf) {
+            pf_dispatch<VEC>(c, lt - k, kn, false);
+            if (pi + 2 == npass) pf_dispatch<VEC>(c, lt - k, kn, true);
+        }
+    }
+    if (k == 4) fwd_pass<4, CHM, VEC>(c, lt, pi == 0);
+    else if (k == 3) fwd_pass<3, CHM, VEC>(c, lt, pi == 0);
+    else if (k == 2) fwd_pass<2, CHM, VEC>(c, lt, pi == 0);
+    else fwd_pass<1, CHM, VEC>(c, lt, pi == 0);
+    lt -= k;
+    __syncthreads();
+    if (pi == 0 && !DBG && T.pf2) {   // the tiles of the block that starts one wave from now
+        const unsigned lin = blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z) + T.pf2;
+        if (lin < gridDim.x * gridDim.y * gridDim.z) {
+            const unsigned nx = lin % gridDim.x, rest = lin / gridDim.x, ny = rest % gridDim.y, nz = rest / gridDim.y;
+            const size_t nbase = ((size_t)nx * T.Rs + nz) * T.N + (size_t)ny * T.TILE;
+            for (unsigned q = c.tid; q < (c.TILE >> 4); q += c.NT) {
+                FH_PREFETCH_L2(ra + nbase + ((size_t)q << 4));
+                FH_PREFETCH_L2(rb + nbase + ((size_t)q << 4));
+            }
+        }
+    }
+}
+// One inverse pass (pass pi) after the turn; the last (largest span) one writes to global.
+template <bool VEC, int CHM>
+DEV void k2_inv_step(K2Ctx& c, const FT& T, unsigned pi, unsigned n4, unsigned n8, unsigned r, unsigned npass, unsigned S) {
+    const unsigned k = pass_k(pi, n4, n8, r, npass);
+    unsigned sumk = 0;
+    for (unsigned j = 0; j < pi; ++j) sumk += pass_k(j, n4, n8, r, npass);
+    const unsigned ltp = S - 1 - sumk;
+    if (pi > 0) {   // the next (smaller-span) inverse pass
+        const unsigned kp = pass_k(pi - 1, n4, n8, r, npass);
+        if (T.k2pf) pf_dispatch<VEC>(c, ltp + kp, kp, true);
+    }
+    __syncthreads();
+    if (k == 4) inv_pass<4, CHM, VEC>(c, ltp, pi == 0);
+    else if (k == 3) inv_pass<3, CHM, VEC>(c, ltp, pi == 0);
+    else if (k == 2) inv_pass<2, CHM, VEC>(c, ltp, pi == 0);
+    else inv_pass<1, CHM, VEC>(c, ltp, pi == 0);
+}
+// The same schedule for one size known at compile time (N = NN, tile = 2^SS, radix-16 passes): all shifts,
+// strides and addresses of the passes fold into immediates.
+template <unsigned NN, unsigned SS, int CHM, bool VEC, bool DBG>
+DEV void k2_fixed(K2Ctx& c, const FT& T, u32* ra, u32* rb) {
+    c.N = NN; c.S = SS; c.TILE = 1u << SS;
+    constexpr unsigned rem = SS - 3;
+    constexpr unsigned n4 = (rem % 3 == 1 && rem >= 4) ? 1u : ((rem % 3 == 2 && rem >= 8) ? 2u : 0u);
+    constexpr unsigned r = (n4 == 0) ? rem % 3 : 0u;
+    constexpr unsigned n8 = (rem - 4 * n4 - r) / 3;
+    constexpr unsigned npass = n4 + n8 + (r ? 1u : 0u) + 1u;
+    static_assert(npass >= 2 && npass <= 5, "schedule length");
+    unsigned lt = SS - 1;
+    k2_fwd_step<VEC, CHM, DBG>(c, T, ra, rb, 0u, n4, n8, r, npass, lt);
+    if constexpr (npass > 2) k2_fwd_step<VEC, CHM, DBG>(c, T, ra, rb, 1u, n4, n8, r, npass, lt);
+    if constexpr (npass > 3) k2_fwd_step<VEC, CHM, DBG>(c, T, ra, rb, 2u, n4, n8, r, npass, lt);
+    if constexpr (npass > 4) k2_fwd_step<VEC, CHM, DBG>(c, T, ra, rb, 3u, n4, n8, r, npass, lt);
+    turn_pass<VEC>(c, lt, false, false);
+    if constexpr (npass > 4) k2_inv_step<VEC, CHM>(c, T, 3u, n4, n8, r, npass, SS);
+    if constexpr (npass > 3) k2_inv_step<VEC, CHM>(c, T, 2u, n4, n8, r, npass, SS);
+    if constexpr (npass > 2) k2_inv_step<VEC, CHM>(c, T, 1u, n4, n8, r, npass, SS);
+    k2_inv_step<VEC, CHM>(c, T, 0u, n4, n8, r, npass, SS);
+}
+
 // grid (E, N/TILE, R), block NT.  In place: the tile of a becomes the product.
-template <unsigned NTB, bool DBG, bool VEC>
+template <unsigned NTB, bool DBG, bool VEC, bool FIX = false>
 __global__ void __launch_bounds__(NTB, 1)
 k2_ntt(u32* __restrict__ ra, u32* __restrict__ rb, FT T) {
     constexpr int CHM = NTB >= 1024 ? 1 : 2;
@@ -1392,59 +1464,27 @@ k2_ntt(u32* __restrict__ ra, u32* __restrict__ rb, FT T) {
     if constexpr (VEC) { c.tw = reinterpret_cast<const uint2*>(T.tw2) + tb; c.psi = nullptr; c.psis = nullptr; }
     else { c.psi = T.psi + tb; c.psis = T.psis + tb; c.tw = nullptr; }
 
-    const unsigned rem = c.S - 3;
-    unsigned n4 = 0, r = rem % 3;
-    if (T.k2r16) {                         // radix-16 passes instead of a pass of radix 2 or 4
-        if (r == 1 && rem >= 4) { n4 = 1; r = 0; }
-        else if (r == 2 && rem >= 8) { n4 = 2; r = 0; }
+    if constexpr (FIX) {   // the sizes with N and the tile as compile-time constants (radix-16 schedule); the launcher only picks this for them
+        if (T.N == 65536u && T.tileLog == 13u) k2_fixed<65536u, 13u, CHM, VEC, DBG>(c, T, ra, rb);
+        else if (T.N == 16384u && T.tileLog == 11u) k2_fixed<16384u, 11u, CHM, VEC, DBG>(c, T, ra, rb);
+        else if (T.N == 8192u && T.tileLog == 10u) k2_fixed<8192u, 10u, CHM, VEC, DBG>(c, T, ra, rb);
+        else if (T.N == 2048u && T.tileLog == 8u) k2_fixed<2048u, 8u, CHM, VEC, DBG>(c, T, ra, rb);
+        return;
     }
-    const unsigned n8 = (rem - 4 * n4 - r) / 3;
-    const unsigned npass = n4 + n8 + (r ? 1u : 0u) + 1u;
-    unsigned lt = c.S - 1;                 // log2 of the first stage's half-span
-    // forward passes before the turn
-    for (unsigned pi = 0; pi + 1 < npass; ++pi) {
-        const unsigned k = pass_k(pi, n4, n8, r, npass);
-        {   // next pass: forward twiddles (and, for the turn pass, the inverse ones too)
-            const unsigned kn = pass_k(pi + 1, n4, n8, r, npass);
-            if (T.k2pf) {
-                pf_dispatch<VEC>(c, lt - k, kn, false);
-                if (pi + 2 == npass) pf_dispatch<VEC>(c, lt - k, kn, true);
-            }
+    if constexpr (!FIX) {
+        const unsigned rem = c.S - 3;
+        unsigned n4 = 0, r = rem % 3;
+        if (T.k2r16) {                         // radix-16 passes instead of a pass of radix 2 or 4
+            if (r == 1 && rem >= 4) { n4 = 1; r = 0; }
+            else if (r == 2 && rem >= 8) { n4 = 2; r = 0; }
         }
-        if (k == 4) fwd_pass<4, CHM, VEC>(c, lt, pi == 0);
-        else if (k == 3) fwd_pass<3, CHM, VEC>(c, lt, pi == 0);
-        else if (k == 2) fwd_pass<2, CHM, VEC>(c, lt, pi == 0);
-        else fwd_pass<1, CHM, VEC>(c, lt, pi == 0);
-        lt -= k;
-        __syncthreads();
-        if (pi == 0 && !DBG && T.pf2) {   // the tiles of the block that starts one wave from now
-            const unsigned lin = blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z) + T.pf2;
-            if (lin < gridDim.x * gridDim.y * gridDim.z) {
-                const unsigned nx = lin % gridDim.x, rest = lin / gridDim.x, ny = rest % gridDim.y, nz = rest / gridDim.y;
-                const size_t nbase = ((size_t)nx * T.Rs + nz) * T.N + (size_t)ny * T.TILE;
-                for (unsigned q = c.tid; q < (c.TILE >> 4); q += c.NT) {
-                    FH_PREFETCH_L2(ra + nbase + ((size_t)q << 4));
-                    FH_PREFETCH_L2(rb + nbase + ((size_t)q << 4));
-                }
-            }
-        }
-    }
-    turn_pass<VEC>(c, lt, npass == 1, npass == 1);
-    // inverse passes after the turn, last (largest span) pass writes to global
-    for (unsigned pi = npass - 1; pi-- > 0;) {
-        const unsigned k = pass_k(pi, n4, n8, r, npass);
-        unsigned sumk = 0;
-        for (unsigned j = 0; j < pi; ++j) sumk += pass_k(j, n4, n8, r, npass);
-        const unsigned ltp = c.S - 1 - sumk;
-        if (pi > 0) {   // the next (smaller-span) inverse pass
-            const unsigned kp = pass_k(pi - 1, n4, n8, r, npass);
-            if (T.k2pf) pf_dispatch<VEC>(c, ltp + kp, kp, true);
-        }
-        __syncthreads();
-        if (k == 4) inv_pass<4, CHM, VEC>(c, ltp, pi == 0);
-        else if (k == 3) inv_pass<3, CHM, VEC>(c, ltp, pi == 0);
-        else if (k == 2) inv_pass<2, CHM, VEC>(c, ltp, pi == 0);
-        else inv_pass<1, CHM, VEC>(c, ltp, pi == 0);
+        const unsigned n8 = (rem - 4 * n4 - r) / 3;
+        const unsigned npass = n4 + n8 + (r ? 1u : 0u) + 1u;
+        unsigned lt = c.S - 1;                 // log2 of the first stage's half-span
+        for (unsigned pi = 0; pi + 1 < npass; ++pi) k2_fwd_step<VEC, CHM, DBG>(c, T, ra, rb, pi, n4, n8, r, npass, lt);
+        turn_pass<VEC>(c, lt, npass == 1, npass == 1);
+        for (unsigned pi = npass - 1; pi-- > 0;) k2_inv_step<VEC, CHM>(c, T, pi, n4, n8, r, npass, c.S);
+
     }
 }
 
@@ -2176,6 +2216,7 @@ struct FastCtx {
     double k2sweep[2] = {0, 0};      // full-batch ms with the K2 twiddle layout = two arrays, interleaved pairs
     double k2pfsweep[2] = {0, 0};    // full-batch ms with K2's twiddle prefetch off / on
     double k2r16sweep[2] = {0, 0};   // full-batch ms with the plain K2 schedule / with radix-16 passes
+    double k2fixsweep[2] = {0, 0};   // full-batch ms without / with the compile-time specialised K2 schedule
     unsigned nsm = 0;                // multiprocessors
     unsigned occ[6] = {1, 1, 1, 1, 1, 1};   // resident blocks per multiprocessor of K1, K2, K4, K1t, K4t, K1u
     unsigned pf_dist(int kern) const {   // blocks between a block and the one whose data it prefetches
@@ -2196,6 +2237,7 @@ struct FastCtx {
     bool k2vec = false;                                       // K2 reads the interleaved pairs with vector loads
     bool k2pf = true;                                         // K2 prefetches the twiddles of the following pass
     bool k2r16 = false;                                       // K2 schedule with radix-16 passes
+    bool k2fix = false;                                       // ... specialised at compile time for the production sizes
     size_t max_window = 0, max_persist = 0;
     // profile of the chosen configuration, milliseconds per batch element
     double ms_k1 = 0, ms_k2 = 0, ms_k4a = 0, ms_k4b = 0, ms_total = 0, ms_old = 0, ms_k1_alu = 0;
@@ -2708,7 +2750,7 @@ void fast_build(State* s, const Big& q, unsigned W) {
     x.nt2 = std::max<unsigned>(1, x.TILE / 16);
     x.accb = (u32*)dmalloc((size_t)x.Emax * N * (L + 3) * sizeof(u32));
     x.vacc = (float*)dmalloc((size_t)x.Emax * N * sizeof(float));
-    T.ps = 0; T.Rs = R; T.first = 1; T.last = 1; T.pf1 = T.pf2 = T.pf4 = T.pf1t = T.pf4t = T.pf1u = 0; T.k2pf = 1; T.k2r16 = 0; T.accb = x.accb; T.vacc = x.vacc;
+    T.ps = 0; T.Rs = R; T.first = 1; T.last = 1; T.pf1 = T.pf2 = T.pf4 = T.pf1t = T.pf4t = T.pf1u = 0; T.k2pf = 1; T.k2r16 = 0; T.k2fix = 0; T.accb = x.accb; T.vacc = x.vacc;
     x.set_subsets(1);
 #ifndef FHERMA_CPU_EMU
     {
@@ -2729,6 +2771,8 @@ void fast_build(State* s, const Big& q, unsigned W) {
 #define FX_K2_ATTR(NTB, DBGF, VECF) if (cudaFuncSetAttribute(fast::k2_ntt<NTB, DBGF, VECF>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)) != cudaSuccess) cudaGetLastError()
     FX_K2_ATTR(1024, false, false); FX_K2_ATTR(512, true, false); FX_K2_ATTR(1024, true, false);
     FX_K2_ATTR(512, false, true); FX_K2_ATTR(1024, false, true); FX_K2_ATTR(512, true, true); FX_K2_ATTR(1024, true, true);
+    if (cudaFuncSetAttribute(fast::k2_ntt<512, false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)) != cudaSuccess) cudaGetLastError();
+    if (cudaFuncSetAttribute(fast::k2_ntt<512, false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)) != cudaSuccess) cudaGetLastError();
 #undef FX_K2_ATTR
     ck(cudaFuncSetAttribute(fast::k4b_crt, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k4b(x)), "smem k4b");
     if (cudaFuncSetAttribute(fast::k1t_convert<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1t()) != cudaSuccess) cudaGetLastError();
@@ -2837,7 +2881,7 @@ BenchResult fx_bench() {
 struct Sub { unsigned ps = 0, Rs = 0; bool first = true, last = true; };
 fast::FT fx_ft(const FastCtx& x, const Sub& sb) {
     fast::FT t = x.ft;
-    t.ps = sb.ps; t.Rs = sb.Rs ? sb.Rs : x.R; t.first = sb.first; t.last = sb.last; t.k2pf = x.k2pf ? 1u : 0u; t.k2r16 = x.k2r16 ? 1u : 0u; t.pf1 = x.pf_dist(0); t.pf2 = x.pf_dist(1); t.pf4 = x.pf_dist(2); t.pf1t = x.pf_dist(3); t.pf4t = x.pf_dist(4); t.pf1u = x.pf_dist(5);
+    t.ps = sb.ps; t.Rs = sb.Rs ? sb.Rs : x.R; t.first = sb.first; t.last = sb.last; t.k2pf = x.k2pf ? 1u : 0u; t.k2r16 = x.k2r16 ? 1u : 0u; t.k2fix = x.k2fix ? 1u : 0u; t.pf1 = x.pf_dist(0); t.pf2 = x.pf_dist(1); t.pf4 = x.pf_dist(2); t.pf1t = x.pf_dist(3); t.pf4t = x.pf_dist(4); t.pf1u = x.pf_dist(5);
     t.accb = x.accb; t.vacc = x.vacc;
     return t;
 }
@@ -2890,14 +2934,23 @@ void fx_launch_k2(const FastCtx& x, unsigned E, const Sub& sb) {
     const fast::FT ft = fx_ft(x, sb);
     dim3 grid(E, x.ft.N / x.TILE, ft.Rs);
 #ifdef FHERMA_CPU_EMU
-    if (x.k2vec) emu::launch(grid, dim3(x.nt2), fx_smem_k2(x), [&] { fast::k2_ntt<512, false, true>(x.ra, x.rb, ft); });
+    const bool fixsz = (ft.N == 65536u && ft.tileLog == 13u) || (ft.N == 16384u && ft.tileLog == 11u) || (ft.N == 8192u && ft.tileLog == 10u) || (ft.N == 2048u && ft.tileLog == 8u);
+    if (x.k2fix && fixsz) {
+        if (x.k2vec) emu::launch(grid, dim3(x.nt2), fx_smem_k2(x), [&] { fast::k2_ntt<512, false, true, true>(x.ra, x.rb, ft); });
+        else emu::launch(grid, dim3(x.nt2), fx_smem_k2(x), [&] { fast::k2_ntt<512, false, false, true>(x.ra, x.rb, ft); });
+    } else if (x.k2vec) emu::launch(grid, dim3(x.nt2), fx_smem_k2(x), [&] { fast::k2_ntt<512, false, true>(x.ra, x.rb, ft); });
     else emu::launch(grid, dim3(x.nt2), fx_smem_k2(x), [&] { fast::k2_ntt<512, false, false>(x.ra, x.rb, ft); });
 #else
     const bool big = x.nt2 > 512;
     cudaStream_t st = (cudaStream_t)x.stream;
     const size_t sm = fx_smem_k2(x);
+    const bool fixsz = (ft.N == 65536u && ft.tileLog == 13u) || (ft.N == 16384u && ft.tileLog == 11u) || (ft.N == 8192u && ft.tileLog == 10u) || (ft.N == 2048u && ft.tileLog == 8u);
+    const bool fix = x.k2fix && fixsz && !big && !x.dbg;
 #define FX_K2(NTB, DBGF, VECF) fast::k2_ntt<NTB, DBGF, VECF><<<grid, x.nt2, sm, st>>>(x.ra, x.rb, ft)
-    if (x.dbg) {
+    if (fix) {
+        if (x.k2vec) fast::k2_ntt<512, false, true, true><<<grid, x.nt2, sm, st>>>(x.ra, x.rb, ft);
+        else fast::k2_ntt<512, false, false, true><<<grid, x.nt2, sm, st>>>(x.ra, x.rb, ft);
+    } else if (x.dbg) {
         if (x.k2vec) { if (big) FX_K2(1024, true, true); else FX_K2(512, true, true); }
         else         { if (big) FX_K2(1024, true, false); else FX_K2(512, true, false); }
     } else {
@@ -3342,6 +3395,11 @@ void fast_tune(State* s, unsigned W, unsigned B) {
     x.k2vec = false;
     if (!fx_matches(s, t, why)) { x.ok = false; x.note = "k2 radix-16 passes: " + why; free_test_batch(t); return; }
     x.k2r16 = false;
+    x.k2fix = true;
+    if (!fx_matches(s, t, why)) { x.ok = false; x.note = "k2 compile-time schedule: " + why; free_test_batch(t); return; }
+    x.k2vec = true;
+    if (!fx_matches(s, t, why)) { x.ok = false; x.note = "k2 compile-time schedule (vector twiddles): " + why; free_test_batch(t); return; }
+    x.k2vec = false; x.k2fix = false;
     x.k1_tc = false; x.k1_u = true;
     if (!fx_matches(s, t, why)) { x.ok = false; x.note = "tensor-core k1 (v2): " + why; free_test_batch(t); return; }
     x.set_subsets(2);
@@ -3368,10 +3426,10 @@ void fast_refine_full(State* s, unsigned B, unsigned W) {
     FastCtx& x = s->fx;
     if (!x.ok || B < 16) return;
     const auto t_start = std::chrono::steady_clock::now();
-    struct Knobs { unsigned E, nt2, S; bool l2, k1, k4; unsigned pf; bool k1u; bool k2v; bool k2p; bool k2r; };
-    auto cur = [&]() { return Knobs{x.E, x.nt2, x.S, x.l2win, x.k1_tc, x.k4_tc, x.pf, x.k1_u, x.k2vec, x.k2pf, x.k2r16}; };
+    struct Knobs { unsigned E, nt2, S; bool l2, k1, k4; unsigned pf; bool k1u; bool k2v; bool k2p; bool k2r; bool k2f; };
+    auto cur = [&]() { return Knobs{x.E, x.nt2, x.S, x.l2win, x.k1_tc, x.k4_tc, x.pf, x.k1_u, x.k2vec, x.k2pf, x.k2r16, x.k2fix}; };
     auto apply = [&](const Knobs& k) {
-        x.E = k.E; x.nt2 = k.nt2; x.set_subsets(k.S); x.k1_tc = k.k1; x.k1_u = k.k1u; x.k4_tc = k.k4; x.pf = k.pf; x.k2vec = k.k2v; x.k2pf = k.k2p; x.k2r16 = k.k2r;
+        x.E = k.E; x.nt2 = k.nt2; x.set_subsets(k.S); x.k1_tc = k.k1; x.k1_u = k.k1u; x.k4_tc = k.k4; x.pf = k.pf; x.k2vec = k.k2v; x.k2pf = k.k2p; x.k2r16 = k.k2r; x.k2fix = k.k2f;
         if (x.l2win != k.l2) { try { fx_set_l2(s, k.l2); } catch (...) { cudaGetLastError(); } }
     };
     const Knobs k0 = cur();
@@ -3521,6 +3579,26 @@ void fast_refine_full(State* s, unsigned B, unsigned W) {
             try {
                 const double m = timeit();
                 x.k2r16sweep[k.k2r ? 1 : 0] = m;
+                if (m < best * 0.99 && verified()) { best = m; bestk = k; }
+            } catch (const std::exception&) { cudaGetLastError(); }
+            apply(bestk);
+        }
+        {   // the compile-time specialised K2 schedule (radix-16 passes, constants for N and the tile)
+            x.k2fixsweep[bestk.k2f ? 1 : 0] = best;
+            Knobs k = bestk; k.k2f = !k.k2f;
+            apply(k);
+            try {
+                const double m = timeit();
+                x.k2fixsweep[k.k2f ? 1 : 0] = m;
+                if (m < best * 0.99 && verified()) { best = m; bestk = k; }
+            } catch (const std::exception&) { cudaGetLastError(); }
+            apply(bestk);
+        }
+        if (bestk.k2f) {   // the specialised kernel has different register needs: look at the twiddle layout again
+            Knobs k = bestk; k.k2v = !k.k2v;
+            apply(k);
+            try {
+                const double m = timeit();
                 if (m < best * 0.99 && verified()) { best = m; bestk = k; }
             } catch (const std::exception&) { cudaGetLastError(); }
             apply(bestk);
@@ -3822,7 +3900,7 @@ void* fherma_init(const fherma::Point& pt) {
             n += snprintf(buf + n, sizeof buf - n, " S%d:", si + 1);
             for (int ei = 0; ei < 5; ++ei) n += snprintf(buf + n, sizeof buf - n, ei ? "/%.1f" : "%.1f", f.sweep[si][ei]);
         }
-        n += snprintf(buf + n, sizeof buf - n, " K1[%.1f/%.1f/%.1f] K2v%d[%.1f/%.1f] K2pf%d[%.1f/%.1f] K2r16_%d[%.1f/%.1f]", f.k1sweep[0], f.k1sweep[1], f.k1sweep[2], (int)f.k2vec, f.k2sweep[0], f.k2sweep[1], (int)f.k2pf, f.k2pfsweep[0], f.k2pfsweep[1], (int)f.k2r16, f.k2r16sweep[0], f.k2r16sweep[1]);
+        n += snprintf(buf + n, sizeof buf - n, " K1[%.1f/%.1f/%.1f] K2v%d[%.1f/%.1f] K2pf%d[%.1f/%.1f] K2r16_%d[%.1f/%.1f] K2fix%d[%.1f/%.1f]", f.k1sweep[0], f.k1sweep[1], f.k1sweep[2], (int)f.k2vec, f.k2sweep[0], f.k2sweep[1], (int)f.k2pf, f.k2pfsweep[0], f.k2pfsweep[1], (int)f.k2r16, f.k2r16sweep[0], f.k2r16sweep[1], (int)f.k2fix, f.k2fixsweep[0], f.k2fixsweep[1]);
         n += snprintf(buf + n, sizeof buf - n, "|F k1=%.1f k2=%.1f k4=%.1f t=%.1f|b E%u k1=%.1f k2=%.1f k4=%.1f|L2 k1=%.1f k2=%.1f k4=%.1f|i=%.1fs %.20s",
                       f.full_k1, f.full_k2, f.full_k4a + f.full_k4b, f.full_total, f.E_base, f.prof_base[0], f.prof_base[1], f.prof_base[2],
                       f.prof_l2[0], f.prof_l2[1], f.prof_l2[2], f.init_s, f.note.c_str());
