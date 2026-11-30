@@ -2675,7 +2675,14 @@ void fast_tune(State* s, unsigned W, unsigned B) {
     make_test_inputs(s, W, t, Bt);
     std::string why;
     x.E = 1; x.nt2 = std::max<unsigned>(1, x.TILE / 16); x.fuse4 = false;
-    if (!fx_matches(s, t, why)) { x.ok = false; x.note = why; free_test_batch(t); return; }
+    bool fine = fx_matches(s, t, why);
+    if (!fine && x.ft.delta != 0) {            // the fold reduction is optional: retry with Barrett
+        const u32 saved = x.ft.delta;
+        x.ft.delta = 0;
+        if (fx_matches(s, t, why)) { fine = true; x.note = "fold reduction rejected"; }
+        else x.ft.delta = saved;
+    }
+    if (!fine) { x.ok = false; x.note = why; free_test_batch(t); return; }
     x.ok = true;
 #ifndef FHERMA_CPU_EMU
     struct Cfg { double ms = 1e30; unsigned E = 1, nt2 = 0; };
@@ -2705,7 +2712,12 @@ void fast_tune(State* s, unsigned W, unsigned B) {
         std::string w2;
         if (fx_matches(s, t, w2)) chosen = true; else why = w2;
     }
-    if (!chosen) { x.ok = false; x.note = why.empty() ? "no valid fast configuration" : why; free_test_batch(t); return; }
+    if (!chosen) {                              // fall back to the configuration that was verified first
+        x.fuse4 = false; x.E = 1; x.nt2 = std::max<unsigned>(1, x.TILE / 16);
+        std::string w2;
+        if (fx_matches(s, t, w2)) { chosen = true; x.note = "tuned configuration rejected"; }
+        else { x.ok = false; x.note = w2.empty() ? why : w2; free_test_batch(t); return; }
+    }
     {   // tensor-core conversion: kept only if it is faster and reproduces the verified result
         x.k1_tc = false;
         double m0 = 1e30;
