@@ -1007,9 +1007,9 @@ DEV void unit_geo(const K2Ctx& c, unsigned lt, unsigned w, unsigned& base, unsig
 // Forward pass.  from_g: read straight from global; else from shared memory.
 // Result goes to shared memory.  The twiddles of a batch of CH units are loaded
 // first, so their global-memory latency is paid once per batch, not per unit.
-template <int K>
+template <int K, int CHM>
 DEV void fwd_pass(const K2Ctx& c, unsigned lt, bool from_g) {
-    constexpr int CH = (K == 3) ? 2 : (K == 2 ? 4 : 8);
+    constexpr int CH = CHM * ((K == 3) ? 1 : (K == 2 ? 2 : 4));
     const unsigned U = c.TILE >> K;
     for (unsigned w0 = c.tid; w0 < U; w0 += c.NT * CH) {
         u32 tw[CH][1 << K], tws[CH][1 << K];
@@ -1076,9 +1076,9 @@ DEV void turn_pass(const K2Ctx& c, unsigned lt, bool from_g, bool to_g) {
         }
     }
 }
-template <int K>
+template <int K, int CHM>
 DEV void inv_pass(const K2Ctx& c, unsigned lt, bool to_g) {
-    constexpr int CH = (K == 3) ? 2 : (K == 2 ? 4 : 8);
+    constexpr int CH = CHM * ((K == 3) ? 1 : (K == 2 ? 2 : 4));
     const unsigned U = c.TILE >> K;
     for (unsigned w0 = c.tid; w0 < U; w0 += c.NT * CH) {
         u32 tw[CH][1 << K], tws[CH][1 << K];
@@ -1133,8 +1133,10 @@ DEV void pf_dispatch(const K2Ctx& c, unsigned lt, unsigned k, bool inverse) {
 }
 
 // grid (E, N/TILE, R), block NT.  In place: the tile of a becomes the product.
-__global__ void __launch_bounds__(512, 1)
+template <unsigned NTB>
+__global__ void __launch_bounds__(NTB, 1)
 k2_ntt(u32* __restrict__ ra, u32* __restrict__ rb, FT T) {
+    constexpr int CHM = NTB >= 1024 ? 1 : 2;
     DYN_SMEM(u32, sm);
     K2Ctx c;
     c.N = T.N; c.TILE = T.TILE; c.S = T.tileLog; c.NT = blockDim.x; c.tid = threadIdx.x;
@@ -1160,9 +1162,9 @@ k2_ntt(u32* __restrict__ ra, u32* __restrict__ rb, FT T) {
             pf_dispatch(c, lt - k, kn, false);
             if (pi + 2 == npass) pf_dispatch(c, lt - k, kn, true);
         }
-        if (k == 3) fwd_pass<3>(c, lt, pi == 0);
-        else if (k == 2) fwd_pass<2>(c, lt, pi == 0);
-        else fwd_pass<1>(c, lt, pi == 0);
+        if (k == 3) fwd_pass<3, CHM>(c, lt, pi == 0);
+        else if (k == 2) fwd_pass<2, CHM>(c, lt, pi == 0);
+        else fwd_pass<1, CHM>(c, lt, pi == 0);
         lt -= k;
         __syncthreads();
     }
@@ -1178,9 +1180,9 @@ k2_ntt(u32* __restrict__ ra, u32* __restrict__ rb, FT T) {
             pf_dispatch(c, ltp + kp, kp, true);
         }
         __syncthreads();
-        if (k == 3) inv_pass<3>(c, ltp, pi == 0);
-        else if (k == 2) inv_pass<2>(c, ltp, pi == 0);
-        else inv_pass<1>(c, ltp, pi == 0);
+        if (k == 3) inv_pass<3, CHM>(c, ltp, pi == 0);
+        else if (k == 2) inv_pass<2, CHM>(c, ltp, pi == 0);
+        else inv_pass<1, CHM>(c, ltp, pi == 0);
     }
 }
 
@@ -2331,7 +2333,8 @@ void fast_build(State* s, const Big& q, unsigned W) {
         cudaGetLastError();
     }
     ck(cudaFuncSetAttribute(fast::k1_convert, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1(x)), "smem k1");
-    ck(cudaFuncSetAttribute(fast::k2_ntt, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)), "smem k2");
+    ck(cudaFuncSetAttribute(fast::k2_ntt<512>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)), "smem k2");
+    if (cudaFuncSetAttribute(fast::k2_ntt<1024>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)) != cudaSuccess) cudaGetLastError();
     ck(cudaFuncSetAttribute(fast::k4b_crt, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k4b(x)), "smem k4b");
     if (cudaFuncSetAttribute(fast::k1t_convert, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1t()) != cudaSuccess) cudaGetLastError();
     if (cudaFuncSetAttribute(fast::k4t_fused, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k4t()) != cudaSuccess) cudaGetLastError();
@@ -2439,9 +2442,10 @@ void fx_launch_k1x(const FastCtx& x, const u32* a, const u32* b, size_t elem0, u
 void fx_launch_k2(const FastCtx& x, unsigned E) {
     dim3 grid(E, x.ft.N / x.TILE, x.R);
 #ifdef FHERMA_CPU_EMU
-    emu::launch(grid, dim3(x.nt2), fx_smem_k2(x), [&] { fast::k2_ntt(x.ra, x.rb, x.ft); });
+    emu::launch(grid, dim3(x.nt2), fx_smem_k2(x), [&] { fast::k2_ntt<512>(x.ra, x.rb, x.ft); });
 #else
-    fast::k2_ntt<<<grid, x.nt2, fx_smem_k2(x), (cudaStream_t)x.stream>>>(x.ra, x.rb, x.ft);
+    if (x.nt2 > 512) fast::k2_ntt<1024><<<grid, x.nt2, fx_smem_k2(x), (cudaStream_t)x.stream>>>(x.ra, x.rb, x.ft);
+    else fast::k2_ntt<512><<<grid, x.nt2, fx_smem_k2(x), (cudaStream_t)x.stream>>>(x.ra, x.rb, x.ft);
     sync_check("fast k2");
 #endif
 }
@@ -2676,10 +2680,10 @@ void fast_tune(State* s, unsigned W, unsigned B) {
 #ifndef FHERMA_CPU_EMU
     struct Cfg { double ms = 1e30; unsigned E = 1, nt2 = 0; };
     Cfg best[2];
-    const unsigned divs[2] = {16, 32};
+    const unsigned divs[3] = {16, 32, 8};
     const unsigned Es[4] = {1, 2, 4, 8};
     for (int fz = 0; fz < 2; ++fz)
-        for (unsigned di = 0; di < 2; ++di)
+        for (unsigned di = 0; di < 3; ++di)
             for (unsigned ei = 0; ei < 4; ++ei) {
                 if (elapsed() > 40.0) continue;               // bound the time spent tuning
                 x.fuse4 = fz != 0; x.E = Es[ei]; x.nt2 = std::max<unsigned>(1, x.TILE / divs[di]);
