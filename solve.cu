@@ -17,6 +17,7 @@
 // Batch handling: the tensor shape of a / b may be {B, N, L} (batched
 // specification) or {N, L} (B = 1); B is read from the tensor, N and L from
 // the point. The batch is processed in chunks to bound device memory.
+#define POLYMUL_DIAG 1   // DIAGNOSTIC BUILD: every case fails with the profile text (run once, then run the next commit)
 #include "fherma.h"
 
 #include <algorithm>
