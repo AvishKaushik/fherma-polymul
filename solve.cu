@@ -1569,7 +1569,7 @@ struct FastCtx {
     fast::FT ft{};
     unsigned R = 0, D = 0, ND = 0, NDP = 0, nDT = 0, TILE = 0, tileLog = 0;
     u32 *ra = nullptr, *rb = nullptr, *vbuf = nullptr;
-    unsigned Emax = 4, E = 1, nt2 = 0;
+    unsigned Emax = 8, E = 1, nt2 = 0;
     bool fuse4 = false;      // K4a+K4b fused into one kernel
     bool k1_tc = false;      // tensor-core conversion kernel
     void* stream = nullptr;  // cudaStream_t the fast pipeline runs on
@@ -2379,10 +2379,10 @@ void fast_tune(State* s, unsigned W, unsigned B) {
     struct Cfg { double ms = 1e30; unsigned E = 1, nt2 = 0; };
     Cfg best[2];
     const unsigned divs[2] = {16, 32};
-    const unsigned Es[3] = {1, 2, 4};
+    const unsigned Es[4] = {1, 2, 4, 8};
     for (int fz = 0; fz < 2; ++fz)
         for (unsigned di = 0; di < 2; ++di)
-            for (unsigned ei = 0; ei < 3; ++ei) {
+            for (unsigned ei = 0; ei < 4; ++ei) {
                 if (elapsed() > 40.0) continue;               // bound the time spent tuning
                 x.fuse4 = fz != 0; x.E = Es[ei]; x.nt2 = std::max<unsigned>(1, x.TILE / divs[di]);
                 try {
