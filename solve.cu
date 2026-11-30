@@ -509,6 +509,10 @@ struct FT {                          // tables, passed to kernels by value
     const u32* mT;                           // [4][72][128] bytes: byte t of the CRT digit (tensor-core K4)
     unsigned N, R, L, D, ND, NDP, TILE, tileLog, Rp;
     u32 delta, W;                            // delta = 2^W - q if it fits in 32 bits and W >= 72, else 0
+    // prime subset of this launch: primes [ps, ps+Rs) of R; partial sums live in accb / vacc between subsets
+    unsigned ps, Rs, first, last;
+    u32* accb;                               // [E][N][L+3] unreduced partial CRT value
+    float* vacc;                             // [E][N]      partial sum of y_i / p_i
 };
 
 __constant__ u32 c_conv[128 * 64];   // [prime][digit] = 2^(28 d + 32) mod p
@@ -733,14 +737,22 @@ HD inline void reduce_tail(u32* t, unsigned L, const FT& T, u32* out) {
     else barrett_tail(t, L, T.qv, T.mu, out);
 }
 
+// Inputs are read once when there is a single subset (evict-first); with several subsets the same limbs
+// are needed again by the next subset, so they must stay in L2 until the last one.
+template <bool STREAM> DEV u32 ldin(const u32* p) {
+    if (STREAM) return __ldcs(p);
+    return __ldg(p);
+}
+
 // ---------------------------------------------------------------------- K1
 // grid (TILE/32, E, 2), block kNW1*32.  A block converts 32 "groups"; group k is
 // the 8 coefficients k + j*TILE (j = 0..7), the inputs of the first 3 NTT stages.
+template <bool STREAM>
 __global__ void __launch_bounds__(kNW1 * 32, 1)
 k1_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
            u32* __restrict__ ra, u32* __restrict__ rb, FT T, size_t elem0) {
     DYN_SMEM(u32, sm);
-    const unsigned N = T.N, L = T.L, R = T.R, D = T.D, TILE = T.TILE;
+    const unsigned N = T.N, L = T.L, R = T.Rs, D = T.D, TILE = T.TILE;   // R: primes of this subset
     const unsigned tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
     const unsigned nthreads = kNW1 * 32;
     const unsigned k0 = blockIdx.x * 32;
@@ -760,7 +772,7 @@ k1_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
 #pragma unroll
     for (unsigned q = 0; q < kPre; ++q) {
         const unsigned idx = tid + q * nthreads;
-        pre[q] = idx < rawn ? __ldcs(limbs + (size_t)k0 * L + idx) : 0u;
+        pre[q] = idx < rawn ? ldin<STREAM>(limbs + (size_t)k0 * L + idx) : 0u;
     }
     for (unsigned j = 0; j < 8; ++j) {
 #pragma unroll
@@ -773,7 +785,7 @@ k1_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
 #pragma unroll
             for (unsigned q = 0; q < kPre; ++q) {
                 const unsigned idx = tid + q * nthreads;
-                pre[q] = idx < rawn ? __ldcs(nsrc + idx) : 0u;
+                pre[q] = idx < rawn ? ldin<STREAM>(nsrc + idx) : 0u;
             }
         }
         __syncthreads();
@@ -799,7 +811,7 @@ k1_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
         for (int j = 0; j < 8; ++j) offj[j] = (unsigned)j * D4 * 32u + lane;
         unsigned cb[4];
 #pragma unroll
-        for (int pp = 0; pp < 4; ++pp) cb[pp] = (qd * 4 + pp) * 64u;
+        for (int pp = 0; pp < 4; ++pp) cb[pp] = (T.ps + qd * 4 + pp) * 64u;
         for (unsigned d = 0; d < D4; d += 4) {
 #pragma unroll
             for (int u = 0; u < 4; ++u) {                 // immediate offsets: no per-digit address math
@@ -817,15 +829,16 @@ k1_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
         }
 #pragma unroll
         for (int pp = 0; pp < 4; ++pp) {
-            const unsigned prime = qd * 4 + pp;
+            const unsigned prime = qd * 4 + pp;                 // local index inside the subset
             if (prime >= R) continue;
-            const u32 p = c_prime[prime].p, pinv = c_prime[prime].pinv, r32 = c_prime[prime].r32;
+            const unsigned gp = T.ps + prime;                   // global prime
+            const u32 p = c_prime[gp].p, pinv = c_prime[gp].pinv, r32 = c_prime[gp].r32;
             u32 r[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) r[j] = reduce_acc(acc[j][pp], p, pinv, r32);
             u32 w[7], ws[7];
 #pragma unroll
-            for (int i = 0; i < 7; ++i) { w[i] = c_prime[prime].tw[i]; ws[i] = c_prime[prime].tw[7 + i]; }
+            for (int i = 0; i < 7; ++i) { w[i] = c_prime[gp].tw[i]; ws[i] = c_prime[gp].tw[7 + i]; }
             net_fwd<3>(r, w, ws, p, 2 * p);
             u32* o = res + (size_t)prime * N + k0 + lane;
 #pragma unroll
@@ -857,11 +870,12 @@ DEV void mma_u8(int* c, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
 #endif
 }
 
+template <bool STREAM>
 __global__ void __launch_bounds__(kNW1T * 32, 1)
 k1t_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
             u32* __restrict__ ra, u32* __restrict__ rb, FT T, size_t elem0) {
     DYN_SMEM(u32, sm);
-    const unsigned N = T.N, L = T.L, R = T.R, TILE = T.TILE, Rp = T.Rp;
+    const unsigned N = T.N, L = T.L, R = T.Rs, TILE = T.TILE;      // R: primes of this subset
     const unsigned tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
     const unsigned k0 = blockIdx.x * 16;
     const size_t e = blockIdx.y;
@@ -875,23 +889,23 @@ k1t_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
         const unsigned j = row >> 4, gl = row & 15;
         const u32* src = limbs + (size_t)(k0 + gl + (size_t)j * TILE) * L;
         u32* dst = A + row * kApitch;
-        for (unsigned w = lane; w < kApitch; w += 32) dst[w] = (w < L) ? __ldcs(src + w) : 0u;
+        for (unsigned w = lane; w < kApitch; w += 32) dst[w] = (w < L) ? ldin<STREAM>(src + w) : 0u;
     }
     __syncthreads();
 
     const unsigned g = lane >> 2, c4 = lane & 3;
     const unsigned nks = (4 * L + 31) / 32;                         // k-steps of 32 bytes (<= 7)
-    const unsigned nOct = Rp >> 3;
+    const unsigned nOct = (R + 7) >> 3;
     for (unsigned o = wid; o < nOct; o += kNW1T) {
         // B fragments of this octet: column n = g is prime o*8+g
         u32 bf[4][7][2];
         {
-            const unsigned pr = o * 8 + g;
+            const unsigned pr = T.ps + o * 8 + g;
 #pragma unroll
             for (int t = 0; t < 4; ++t)
 #pragma unroll
                 for (int ks = 0; ks < 7; ++ks) {
-                    const u32* bp = T.cbT + (size_t)(t * Rp + pr) * 56 + ks * 8 + c4;
+                    const u32* bp = T.cbT + (size_t)(t * T.Rp + pr) * 56 + ks * 8 + c4;
                     bf[t][ks][0] = ks < (int)nks ? __ldg(bp) : 0u;
                     bf[t][ks][1] = ks < (int)nks ? __ldg(bp + 4) : 0u;
                 }
@@ -899,11 +913,11 @@ k1t_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
         u32 pq[2], pinvq[2], r32q[2];                              // constants of this thread's two columns
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const unsigned pc = o * 8 + 2 * c4 + h;
+            const unsigned pc = o * 8 + 2 * c4 + h;            // local
             const bool ok = pc < R;
-            pq[h] = ok ? c_prime[pc].p : 3u;
-            pinvq[h] = ok ? c_prime[pc].pinv : 1u;
-            r32q[h] = ok ? c_prime[pc].r32 : 1u;
+            pq[h] = ok ? c_prime[T.ps + pc].p : 3u;
+            pinvq[h] = ok ? c_prime[T.ps + pc].pinv : 1u;
+            r32q[h] = ok ? c_prime[T.ps + pc].r32 : 1u;
         }
 #pragma unroll 1
         for (unsigned m = 0; m < kRowsT / 16; ++m) {
@@ -935,15 +949,15 @@ k1t_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
         for (int it = 0; it < 4; ++it) {
             const unsigned task = lane + 32u * it;
             const unsigned col = task >> 4, gl = task & 15;
-            const unsigned prime = o * 8 + col;
+            const unsigned prime = o * 8 + col;                // local index inside the subset
             if (prime < R) {
                 u32 r[8];
 #pragma unroll
                 for (int j = 0; j < 8; ++j) r[j] = Rs[col * kRsPitch + j * 16 + gl];
-                const u32 p = c_prime[prime].p;
+                const u32 p = c_prime[T.ps + prime].p;
                 u32 w[7], ws[7];
 #pragma unroll
-                for (int i = 0; i < 7; ++i) { w[i] = c_prime[prime].tw[i]; ws[i] = c_prime[prime].tw[7 + i]; }
+                for (int i = 0; i < 7; ++i) { w[i] = c_prime[T.ps + prime].tw[i]; ws[i] = c_prime[T.ps + prime].tw[7 + i]; }
                 net_fwd<3>(r, w, ws, p, 2 * p);
                 u32* o2 = res + (size_t)prime * N + k0 + gl;
 #pragma unroll
@@ -1139,8 +1153,8 @@ k2_ntt(u32* __restrict__ ra, u32* __restrict__ rb, FT T) {
     K2Ctx c;
     c.N = T.N; c.TILE = T.TILE; c.S = T.tileLog; c.NT = blockDim.x; c.tid = threadIdx.x;
     c.tau = blockIdx.y;
-    const unsigned prime = blockIdx.z;
-    const size_t gbase = ((size_t)blockIdx.x * T.R + prime) * T.N + (size_t)c.tau * c.TILE;
+    const unsigned prime = T.ps + blockIdx.z;                  // global prime of this block
+    const size_t gbase = ((size_t)blockIdx.x * T.Rs + blockIdx.z) * T.N + (size_t)c.tau * c.TILE;
     c.gA = ra + gbase; c.gB = rb + gbase;
     const unsigned pstride = c.TILE + (c.TILE >> 3) + 8;
     c.sA = sm; c.sB = sm + pstride;
@@ -1338,7 +1352,7 @@ constexpr unsigned kYStr = 144;     // row stride of the y tile (== 16 mod 32)
 __global__ void __launch_bounds__(256, 1)
 k4_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0) {
     DYN_SMEM(u32, sm);
-    const unsigned N = T.N, R = T.R, L = T.L, NDP = T.NDP, TILE = T.TILE;
+    const unsigned N = T.N, R = T.Rs, L = T.L, NDP = T.NDP, TILE = T.TILE;   // R: primes of this subset
     const unsigned nDT = NDP / kTd;
     const unsigned RS = NDP | 1u;
     const unsigned tid = threadIdx.x, lane = tid & 31, dt = tid >> 5;
@@ -1365,17 +1379,18 @@ k4_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0) 
     for (unsigned i0 = 0; i0 < R; i0 += kPR) {
         const unsigned cnt = (R - i0 < kPR) ? (R - i0) : kPR;
         for (unsigned task = tid; task < cnt * 16; task += nthreads) {
-            const unsigned ir = task >> 4, i = i0 + ir;      // (task & 15) == kl
-            const u32 p = c_prime[i].p, p2 = 2 * p, kadd = c_prime[i].kadd;
-            const u32 ip = c_prime[i].invP, ips = c_prime[i].invPs;
-            const float rc = c_prime[i].rcp;
+            const unsigned ir = task >> 4, i = i0 + ir;      // (task & 15) == kl; i is local to the subset
+            const unsigned gi = T.ps + i;                    // global prime
+            const u32 p = c_prime[gi].p, p2 = 2 * p, kadd = c_prime[gi].kadd;
+            const u32 ip = c_prime[gi].invP, ips = c_prime[gi].invPs;
+            const float rc = c_prime[gi].rcp;
             const u32* row = rbase + (size_t)i * N + kb + kl;
             u32 x[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) x[j] = row[(size_t)j * TILE];
             u32 w[7], ws[7];
 #pragma unroll
-            for (int q = 0; q < 7; ++q) { w[q] = c_prime[i].twi[q]; ws[q] = c_prime[i].twi[7 + q]; }
+            for (int q = 0; q < 7; ++q) { w[q] = c_prime[gi].twi[q]; ws[q] = c_prime[gi].twi[7 + q]; }
             net_inv_f<3>(x, w, ws, p, p2);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -1391,7 +1406,7 @@ k4_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0) 
             u32 yv[4];
 #pragma unroll
             for (int cc = 0; cc < 4; ++cc) yv[cc] = Ys[ir * kYStr + cc * 32 + lane];
-            const u32* mrow = T.mtab + (size_t)(i0 + ir) * NDP + dt * kTd;
+            const u32* mrow = T.mtab + (size_t)(T.ps + i0 + ir) * NDP + dt * kTd;
             u32 m[kTd];
 #pragma unroll
             for (unsigned u = 0; u < kTd; u += 2) {
@@ -1412,7 +1427,10 @@ k4_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0) 
     for (unsigned c = tid; c < 128; c += nthreads) {
         float s = 0.f;
         for (unsigned w2 = 0; w2 < (nthreads >> 4); ++w2) s += part[w2 * 128 + c];
-        vs[c] = (u32)floorf(s + 0.25f);
+        const size_t vpos = e * (size_t)N + kb + (c & 15) + (size_t)(c >> 4) * TILE;
+        if (!T.first) s += T.vacc[vpos];
+        if (T.last) vs[c] = (u32)floorf(s + 0.25f);
+        else { vs[c] = 0; T.vacc[vpos] = s; }               // v is only known after the last subset
     }
     __syncthreads();
     u32 dg[4][kTd];
@@ -1440,6 +1458,7 @@ k4_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0) 
         Cs[(dt * 128 + c) * 2 + 1] = (u32)(co[cc] >> 32);
     }
     __syncthreads();
+    const unsigned LP = L + 3;                               // limbs of an unreduced partial value
     for (unsigned c = tid; c < 128; c += nthreads) {
         u32 t[kMaxL + 6];
         for (unsigned j = 0; j < kMaxL + 6; ++j) t[j] = 0;
@@ -1457,16 +1476,38 @@ k4_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0) 
             carry += (u64)Cs[(dt2 * 128 + c) * 2] | ((u64)Cs[(dt2 * 128 + c) * 2 + 1] << 32);
         }
         if (nb > 0) t[nl++] = (u32)buf;
-        u32 r[kMaxL + 2];
-        reduce_tail(t, L, T, r);
-        for (unsigned j = 0; j < L; ++j) Ds[c * RS + j] = r[j];
+        if (!T.first) {                                       // add the partial value of the earlier subsets
+            const size_t apos = (e * (size_t)N + kb + (c & 15) + (size_t)(c >> 4) * TILE) * LP;
+            u64 cr = 0;
+            for (unsigned j = 0; j < LP; ++j) {
+                const u64 cur = (u64)t[j] + T.accb[apos + j] + cr;
+                t[j] = (u32)cur;
+                cr = cur >> 32;
+            }
+        }
+        if (T.last) {
+            u32 r[kMaxL + 2];
+            reduce_tail(t, L, T, r);
+            for (unsigned j = 0; j < L; ++j) Ds[c * RS + j] = r[j];
+        } else {
+            for (unsigned j = 0; j < LP; ++j) Ds[c * RS + j] = t[j];
+        }
     }
     __syncthreads();
-    u32* dst = out + (elem0 + e) * (size_t)N * L;
-    for (unsigned idx = tid; idx < 128 * L; idx += nthreads) {
-        const unsigned c = idx / L, j = idx - c * L;
-        const size_t pos = (size_t)kb + (c & 15) + (size_t)(c >> 4) * TILE;
-        __stcs(dst + pos * L + j, Ds[c * RS + j]);
+    if (T.last) {
+        u32* dst = out + (elem0 + e) * (size_t)N * L;
+        for (unsigned idx = tid; idx < 128 * L; idx += nthreads) {
+            const unsigned c = idx / L, j = idx - c * L;
+            const size_t pos = (size_t)kb + (c & 15) + (size_t)(c >> 4) * TILE;
+            __stcs(dst + pos * L + j, Ds[c * RS + j]);
+        }
+    } else {
+        u32* dsta = T.accb + e * (size_t)N * LP;
+        for (unsigned idx = tid; idx < 128 * LP; idx += nthreads) {
+            const unsigned c = idx / LP, j = idx - c * LP;
+            const size_t pos = (size_t)kb + (c & 15) + (size_t)(c >> 4) * TILE;
+            dsta[pos * LP + j] = Ds[c * RS + j];
+        }
     }
 }
 
@@ -1548,7 +1589,7 @@ constexpr unsigned kDsw = 73;        // words per coefficient row of the digit s
 __global__ void __launch_bounds__(kT4Thr, 2)
 k4t_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0) {
     DYN_SMEM(u32, sm);
-    const unsigned N = T.N, R = T.R, L = T.L, ND = T.ND, TILE = T.TILE;
+    const unsigned N = T.N, R = T.Rs, L = T.L, ND = T.ND, TILE = T.TILE;   // R: primes of this subset
     const unsigned tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
     const unsigned kb = blockIdx.x * 8, kl = tid & 7;
     const size_t e = blockIdx.y;
@@ -1568,17 +1609,18 @@ k4t_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0)
 #pragma unroll
     for (int j = 0; j < 8; ++j) sf[j] = 0.f;
     for (unsigned task = tid; task < R * 8; task += kT4Thr) {
-        const unsigned i = task >> 3;                          // (task & 7) == kl
-        const u32 p = c_prime[i].p, p2 = 2 * p, kadd = c_prime[i].kadd;
-        const u32 ip = c_prime[i].invP, ips = c_prime[i].invPs;
-        const float rc = c_prime[i].rcp;
+        const unsigned i = task >> 3;                          // (task & 7) == kl; local to the subset
+        const unsigned gi = T.ps + i;                          // global prime
+        const u32 p = c_prime[gi].p, p2 = 2 * p, kadd = c_prime[gi].kadd;
+        const u32 ip = c_prime[gi].invP, ips = c_prime[gi].invPs;
+        const float rc = c_prime[gi].rcp;
         const u32* row = rbase + (size_t)i * N + kb + kl;
         u32 x[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) x[j] = row[(size_t)j * TILE];
         u32 w[7], ws[7];
 #pragma unroll
-        for (int q = 0; q < 7; ++q) { w[q] = c_prime[i].twi[q]; ws[q] = c_prime[i].twi[7 + q]; }
+        for (int q = 0; q < 7; ++q) { w[q] = c_prime[gi].twi[q]; ws[q] = c_prime[gi].twi[7 + q]; }
         net_inv_f<3>(x, w, ws, p, p2);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -1597,7 +1639,10 @@ k4t_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0)
     for (unsigned c = tid; c < 64; c += kT4Thr) {
         float sum = 0.f;
         for (unsigned w2 = 0; w2 < kT4Thr / 8; ++w2) sum += part[w2 * 64 + c];
-        vs[c] = (u32)floorf(sum + 0.25f);
+        const size_t vpos = e * (size_t)N + kb + (c & 7) + (size_t)(c >> 3) * TILE;
+        if (!T.first) sum += T.vacc[vpos];
+        if (T.last) vs[c] = (u32)floorf(sum + 0.25f);
+        else { vs[c] = 0; T.vacc[vpos] = sum; }                 // v is only known after the last subset
     }
     __syncthreads();
 
@@ -1623,7 +1668,7 @@ k4t_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0)
             u32 bf[4][2];
 #pragma unroll
             for (int t = 0; t < 4; ++t) {
-                const u32* bp = T.mT + (size_t)(t * kNDt + nt * 8 + g) * 32 + ks * 8 + c4;
+                const u32* bp = T.mT + (size_t)(t * kNDt + nt * 8 + g) * 32 + (T.ps >> 2) + ks * 8 + c4;
                 bf[t][0] = __ldg(bp);
                 bf[t][1] = __ldg(bp + 4);
             }
@@ -1664,7 +1709,8 @@ k4t_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0)
     }
     __syncthreads();
 
-    // phase 3: carry chain over the digits, pack to limbs, Barrett (one thread per coefficient)
+    // phase 3: carry chain over the digits, pack to limbs, reduce (one thread per coefficient)
+    const unsigned LP = L + 3;                                 // limbs of an unreduced partial value
     for (unsigned c = tid; c < 64; c += kT4Thr) {
         u32 t[kMaxL + 6];
         for (unsigned j = 0; j < kMaxL + 6; ++j) t[j] = 0;
@@ -1681,16 +1727,38 @@ k4t_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0)
             if (nb >= 32) { t[nl++] = (u32)buf; buf >>= 32; nb -= 32; }
         }
         if (nb > 0) t[nl++] = (u32)buf;
-        u32 r[kMaxL + 2];
-        reduce_tail(t, L, T, r);
-        for (unsigned j = 0; j < L; ++j) Dlo[c * kDsw + j] = r[j];
+        if (!T.first) {                                        // add the partial value of the earlier subsets
+            const size_t apos = (e * (size_t)N + kb + (c & 7) + (size_t)(c >> 3) * TILE) * LP;
+            u64 cr = 0;
+            for (unsigned j = 0; j < LP; ++j) {
+                const u64 cur = (u64)t[j] + T.accb[apos + j] + cr;
+                t[j] = (u32)cur;
+                cr = cur >> 32;
+            }
+        }
+        if (T.last) {
+            u32 r[kMaxL + 2];
+            reduce_tail(t, L, T, r);
+            for (unsigned j = 0; j < L; ++j) Dlo[c * kDsw + j] = r[j];
+        } else {
+            for (unsigned j = 0; j < LP; ++j) Dlo[c * kDsw + j] = t[j];
+        }
     }
     __syncthreads();
-    u32* dst = out + (elem0 + e) * (size_t)N * L;
-    for (unsigned idx = tid; idx < 64 * L; idx += kT4Thr) {
-        const unsigned c = idx / L, j = idx - c * L;
-        const size_t pos = (size_t)kb + (c & 7) + (size_t)(c >> 3) * TILE;
-        __stcs(dst + pos * L + j, Dlo[c * kDsw + j]);
+    if (T.last) {
+        u32* dst = out + (elem0 + e) * (size_t)N * L;
+        for (unsigned idx = tid; idx < 64 * L; idx += kT4Thr) {
+            const unsigned c = idx / L, j = idx - c * L;
+            const size_t pos = (size_t)kb + (c & 7) + (size_t)(c >> 3) * TILE;
+            __stcs(dst + pos * L + j, Dlo[c * kDsw + j]);
+        }
+    } else {
+        u32* dsta = T.accb + e * (size_t)N * LP;
+        for (unsigned idx = tid; idx < 64 * LP; idx += kT4Thr) {
+            const unsigned c = idx / LP, j = idx - c * LP;
+            const size_t pos = (size_t)kb + (c & 7) + (size_t)(c >> 3) * TILE;
+            dsta[pos * LP + j] = Dlo[c * kDsw + j];
+        }
     }
 }
 
@@ -1813,6 +1881,16 @@ struct FastCtx {
     bool fuse4 = false;      // K4a+K4b fused into one kernel
     bool k1_tc = false;      // tensor-core conversion kernel
     bool k4_tc = false;      // tensor-core CRT kernel
+    unsigned S = 1, Rs0 = 0; // prime subsets: S requested, Rs0 primes per subset (multiple of 4)
+    u32* accb = nullptr;     // [Emax][N][L+3] partial CRT values between subsets
+    float* vacc = nullptr;   // [Emax][N]      partial sums of y_i / p_i between subsets
+    unsigned Smax = 1;       // largest verified subset count
+    double sweep[4][4] = {};         // full-batch ms for S=1..4 (rows) x E=1,2,4,8 (columns); 0 = not measured
+    double prof_base[3] = {0, 0, 0}; // k1,k2,k4 ms of the best S=1 configuration (full batch)
+    double init_s = 0;               // seconds spent in the full-batch refinement
+    unsigned E_base = 0;             // best group size with S=1
+    unsigned nsub() const { return Rs0 ? (R + Rs0 - 1) / Rs0 : 1; }
+    void set_subsets(unsigned s_) { S = s_ ? s_ : 1; Rs0 = (((R + S - 1) / S) + 3) & ~3u; }   // multiple of 4
     void* stream = nullptr;  // cudaStream_t the fast pipeline runs on
     bool l2win = false;      // twiddle tables pinned in L2 (access policy window)
     const void* tab_ptr = nullptr; size_t tab_bytes = 0;
@@ -2269,7 +2347,7 @@ void fast_build(State* s, const Big& q, unsigned W) {
     fx_copy_const(conv);
     {   // tensor-core K1: byte t of 2^(8e+32) mod p, e < 4L, as a [4][Rp][224]-byte table
         const unsigned Rp = (R + 7) & ~7u;
-        std::vector<u32> cb((size_t)4 * Rp * 56, 0);
+        std::vector<u32> cb((size_t)(4 * Rp + 16) * 56, 0);      // + zero rows: the last subset's fragments may overrun
         for (unsigned i = 0; i < R; ++i)
             for (unsigned e = 0; e < 4 * L; ++e) {
                 const u32 v = (u32)powmod(2, 8ull * e + 32, primes[i]);
@@ -2283,7 +2361,7 @@ void fast_build(State* s, const Big& q, unsigned W) {
     }
     {   // tensor-core K4: byte t of the CRT digits as a [4][72][128]-byte table (i contiguous)
         if (x.ND > fast::kNDt || R > 128) throw std::runtime_error("fast path: CRT digits do not fit the tensor-core layout");
-        std::vector<u32> mt((size_t)4 * fast::kNDt * 32, 0);
+        std::vector<u32> mt((size_t)4 * fast::kNDt * 32 + 256, 0);   // + zero padding: fragments of the last subset may overrun
         for (unsigned i = 0; i < R; ++i)
             for (unsigned d = 0; d < x.ND; ++d) {
                 const u32 v = mtab[(size_t)i * x.NDP + d];
@@ -2319,6 +2397,10 @@ void fast_build(State* s, const Big& q, unsigned W) {
     x.rb = (u32*)dmalloc(resw * sizeof(u32));
     x.vbuf = (u32*)dmalloc((size_t)x.Emax * N * sizeof(u32));
     x.nt2 = std::max<unsigned>(1, x.TILE / 16);
+    x.accb = (u32*)dmalloc((size_t)x.Emax * N * (L + 3) * sizeof(u32));
+    x.vacc = (float*)dmalloc((size_t)x.Emax * N * sizeof(float));
+    T.ps = 0; T.Rs = R; T.first = 1; T.last = 1; T.accb = x.accb; T.vacc = x.vacc;
+    x.set_subsets(1);
 #ifndef FHERMA_CPU_EMU
     {
         cudaStream_t st;
@@ -2330,11 +2412,13 @@ void fast_build(State* s, const Big& q, unsigned W) {
         if (cudaDeviceGetAttribute(&v, cudaDevAttrMaxPersistingL2CacheSize, dev) == cudaSuccess) x.max_persist = (size_t)v;
         cudaGetLastError();
     }
-    ck(cudaFuncSetAttribute(fast::k1_convert, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1(x)), "smem k1");
+    ck(cudaFuncSetAttribute(fast::k1_convert<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1(x)), "smem k1");
+    ck(cudaFuncSetAttribute(fast::k1_convert<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1(x)), "smem k1 (cached)");
     ck(cudaFuncSetAttribute(fast::k2_ntt<512>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)), "smem k2");
     if (cudaFuncSetAttribute(fast::k2_ntt<1024>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k2(x)) != cudaSuccess) cudaGetLastError();
     ck(cudaFuncSetAttribute(fast::k4b_crt, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k4b(x)), "smem k4b");
-    if (cudaFuncSetAttribute(fast::k1t_convert, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1t()) != cudaSuccess) cudaGetLastError();
+    if (cudaFuncSetAttribute(fast::k1t_convert<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1t()) != cudaSuccess) cudaGetLastError();
+    if (cudaFuncSetAttribute(fast::k1t_convert<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1t()) != cudaSuccess) cudaGetLastError();
     if (cudaFuncSetAttribute(fast::k4t_fused, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k4t()) != cudaSuccess) cudaGetLastError();
     ck(cudaFuncSetAttribute(fast::k4_fused, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k4f(x)), "smem k4f");
 #endif
@@ -2414,36 +2498,50 @@ BenchResult fx_bench() {
 #endif
 
 // ------------------------------------------------------------------ launchers
-void fx_launch_k1(const FastCtx& x, const u32* a, const u32* b, size_t elem0, unsigned E) {
+// A subset of the primes handled by one set of launches.
+struct Sub { unsigned ps = 0, Rs = 0; bool first = true, last = true; };
+fast::FT fx_ft(const FastCtx& x, const Sub& sb) {
+    fast::FT t = x.ft;
+    t.ps = sb.ps; t.Rs = sb.Rs ? sb.Rs : x.R; t.first = sb.first; t.last = sb.last;
+    t.accb = x.accb; t.vacc = x.vacc;
+    return t;
+}
+
+void fx_launch_k1(const FastCtx& x, const u32* a, const u32* b, size_t elem0, unsigned E, const Sub& sb) {
+    const fast::FT ft = fx_ft(x, sb);
     dim3 grid(x.TILE / 32, E, 2);
 #ifdef FHERMA_CPU_EMU
     emu::launch(grid, dim3(fast::kNW1 * 32), fx_smem_k1(x),
-                [&] { fast::k1_convert(a, b, x.ra, x.rb, x.ft, elem0); });
+                [&] { if (ft.last) fast::k1_convert<true>(a, b, x.ra, x.rb, ft, elem0); else fast::k1_convert<false>(a, b, x.ra, x.rb, ft, elem0); });
 #else
-    fast::k1_convert<<<grid, fast::kNW1 * 32, fx_smem_k1(x), (cudaStream_t)x.stream>>>(a, b, x.ra, x.rb, x.ft, elem0);
+    if (ft.last) fast::k1_convert<true><<<grid, fast::kNW1 * 32, fx_smem_k1(x), (cudaStream_t)x.stream>>>(a, b, x.ra, x.rb, ft, elem0);
+    else fast::k1_convert<false><<<grid, fast::kNW1 * 32, fx_smem_k1(x), (cudaStream_t)x.stream>>>(a, b, x.ra, x.rb, ft, elem0);
     sync_check("fast k1");
 #endif
 }
-void fx_launch_k1t(const FastCtx& x, const u32* a, const u32* b, size_t elem0, unsigned E) {
+void fx_launch_k1t(const FastCtx& x, const u32* a, const u32* b, size_t elem0, unsigned E, const Sub& sb) {
+    const fast::FT ft = fx_ft(x, sb);
     dim3 grid(x.TILE / 16, E, 2);
 #ifdef FHERMA_CPU_EMU
     emu::launch(grid, dim3(fast::kNW1T * 32), fx_smem_k1t(),
-                [&] { fast::k1t_convert(a, b, x.ra, x.rb, x.ft, elem0); });
+                [&] { if (ft.last) fast::k1t_convert<true>(a, b, x.ra, x.rb, ft, elem0); else fast::k1t_convert<false>(a, b, x.ra, x.rb, ft, elem0); });
 #else
-    fast::k1t_convert<<<grid, fast::kNW1T * 32, fx_smem_k1t(), (cudaStream_t)x.stream>>>(a, b, x.ra, x.rb, x.ft, elem0);
+    if (ft.last) fast::k1t_convert<true><<<grid, fast::kNW1T * 32, fx_smem_k1t(), (cudaStream_t)x.stream>>>(a, b, x.ra, x.rb, ft, elem0);
+    else fast::k1t_convert<false><<<grid, fast::kNW1T * 32, fx_smem_k1t(), (cudaStream_t)x.stream>>>(a, b, x.ra, x.rb, ft, elem0);
     sync_check("fast k1t");
 #endif
 }
-void fx_launch_k1x(const FastCtx& x, const u32* a, const u32* b, size_t elem0, unsigned E) {
-    if (x.k1_tc) fx_launch_k1t(x, a, b, elem0, E); else fx_launch_k1(x, a, b, elem0, E);
+void fx_launch_k1x(const FastCtx& x, const u32* a, const u32* b, size_t elem0, unsigned E, const Sub& sb) {
+    if (x.k1_tc) fx_launch_k1t(x, a, b, elem0, E, sb); else fx_launch_k1(x, a, b, elem0, E, sb);
 }
-void fx_launch_k2(const FastCtx& x, unsigned E) {
-    dim3 grid(E, x.ft.N / x.TILE, x.R);
+void fx_launch_k2(const FastCtx& x, unsigned E, const Sub& sb) {
+    const fast::FT ft = fx_ft(x, sb);
+    dim3 grid(E, x.ft.N / x.TILE, ft.Rs);
 #ifdef FHERMA_CPU_EMU
-    emu::launch(grid, dim3(x.nt2), fx_smem_k2(x), [&] { fast::k2_ntt<512>(x.ra, x.rb, x.ft); });
+    emu::launch(grid, dim3(x.nt2), fx_smem_k2(x), [&] { fast::k2_ntt<512>(x.ra, x.rb, ft); });
 #else
-    if (x.nt2 > 512) fast::k2_ntt<1024><<<grid, x.nt2, fx_smem_k2(x), (cudaStream_t)x.stream>>>(x.ra, x.rb, x.ft);
-    else fast::k2_ntt<512><<<grid, x.nt2, fx_smem_k2(x), (cudaStream_t)x.stream>>>(x.ra, x.rb, x.ft);
+    if (x.nt2 > 512) fast::k2_ntt<1024><<<grid, x.nt2, fx_smem_k2(x), (cudaStream_t)x.stream>>>(x.ra, x.rb, ft);
+    else fast::k2_ntt<512><<<grid, x.nt2, fx_smem_k2(x), (cudaStream_t)x.stream>>>(x.ra, x.rb, ft);
     sync_check("fast k2");
 #endif
 }
@@ -2495,39 +2593,47 @@ void fx_set_l2(State* s, bool on) {
 }
 #endif
 
-void fx_launch_k4f(const FastCtx& x, u32* c, size_t elem0, unsigned E) {
+void fx_launch_k4f(const FastCtx& x, u32* c, size_t elem0, unsigned E, const Sub& sb) {
+    const fast::FT ft = fx_ft(x, sb);
     dim3 grid(x.TILE / 16, E);
 #ifdef FHERMA_CPU_EMU
-    emu::launch(grid, dim3(32 * x.nDT), fx_smem_k4f(x), [&] { fast::k4_fused(x.ra, c, x.ft, elem0); });
+    emu::launch(grid, dim3(32 * x.nDT), fx_smem_k4f(x), [&] { fast::k4_fused(x.ra, c, ft, elem0); });
 #else
-    fast::k4_fused<<<grid, 32 * x.nDT, fx_smem_k4f(x), (cudaStream_t)x.stream>>>(x.ra, c, x.ft, elem0);
+    fast::k4_fused<<<grid, 32 * x.nDT, fx_smem_k4f(x), (cudaStream_t)x.stream>>>(x.ra, c, ft, elem0);
     sync_check("fast k4 fused");
 #endif
 }
 
-void fx_launch_k4t(const FastCtx& x, u32* c, size_t elem0, unsigned E) {
+void fx_launch_k4t(const FastCtx& x, u32* c, size_t elem0, unsigned E, const Sub& sb) {
+    const fast::FT ft = fx_ft(x, sb);
     dim3 grid(x.TILE / 8, E);
 #ifdef FHERMA_CPU_EMU
-    emu::launch(grid, dim3(fast::kT4Thr), fx_smem_k4t(), [&] { fast::k4t_fused(x.ra, c, x.ft, elem0); });
+    emu::launch(grid, dim3(fast::kT4Thr), fx_smem_k4t(), [&] { fast::k4t_fused(x.ra, c, ft, elem0); });
 #else
-    fast::k4t_fused<<<grid, fast::kT4Thr, fx_smem_k4t(), (cudaStream_t)x.stream>>>(x.ra, c, x.ft, elem0);
+    fast::k4t_fused<<<grid, fast::kT4Thr, fx_smem_k4t(), (cudaStream_t)x.stream>>>(x.ra, c, ft, elem0);
     sync_check("fast k4t");
 #endif
 }
 
 void run_fast(State* s, const u32* a, const u32* b, u32* c, size_t B) {
     FastCtx& x = s->fx;
+    const unsigned nsub = x.nsub();
     for (size_t e0 = 0; e0 < B; e0 += x.E) {
         const unsigned E = (unsigned)std::min<size_t>(x.E, B - e0);
-        fx_launch_k1x(x, a + e0 * (size_t)s->N * s->L, b + e0 * (size_t)s->N * s->L, 0, E);
-        fx_launch_k2(x, E);
-        if (x.k4_tc) {
-            fx_launch_k4t(x, c + e0 * (size_t)s->N * s->L, 0, E);
-        } else if (x.fuse4) {
-            fx_launch_k4f(x, c + e0 * (size_t)s->N * s->L, 0, E);
-        } else {
-            fx_launch_k4a(x, E);
-            fx_launch_k4b(x, c + e0 * (size_t)s->N * s->L, 0, E);
+        for (unsigned su = 0; su < nsub; ++su) {
+            Sub sb;
+            sb.ps = su * x.Rs0; sb.Rs = std::min(x.Rs0, x.R - sb.ps);
+            sb.first = su == 0; sb.last = su + 1 == nsub;
+            fx_launch_k1x(x, a + e0 * (size_t)s->N * s->L, b + e0 * (size_t)s->N * s->L, 0, E, sb);
+            fx_launch_k2(x, E, sb);
+            if (x.k4_tc) {
+                fx_launch_k4t(x, c + e0 * (size_t)s->N * s->L, 0, E, sb);
+            } else if (x.fuse4 || nsub > 1) {                 // subsets need the fused kernel
+                fx_launch_k4f(x, c + e0 * (size_t)s->N * s->L, 0, E, sb);
+            } else {
+                fx_launch_k4a(x, E);
+                fx_launch_k4b(x, c + e0 * (size_t)s->N * s->L, 0, E);
+            }
         }
     }
 }
@@ -2604,46 +2710,77 @@ void free_test_batch(TestBatch& t) { dfree(t.a); dfree(t.b); dfree(t.c0); dfree(
 #ifdef FHERMA_CPU_EMU
 double fx_time_ms(State* s, const TestBatch& t, double* parts) { (void)s; (void)t; (void)parts; return 0; }
 #else
-// Milliseconds for the fast pipeline on the batch; parts[] gets k1,k2,k4a,k4b.
+// Milliseconds for the fast pipeline on the batch; parts[] gets k1,k2,k4a,k4b (summed over the subsets).
+// Every kernel is bracketed by events, so this is a profile, not the timing of the real (asynchronous) run.
 double fx_time_ms(State* s, const TestBatch& t, double* parts) {
     FastCtx& x = s->fx;
     cudaStream_t st = (cudaStream_t)x.stream;
     const size_t per = t.per;
-    cudaEvent_t ev[5];
-    for (auto& e : ev) ck(cudaEventCreate(&e), "event");
+    const unsigned nsub = x.nsub();
     double sum[4] = {0, 0, 0, 0}, total = 0;
-    cudaEvent_t t0, t1;
-    ck(cudaEventCreate(&t0), "event"); ck(cudaEventCreate(&t1), "event");
     for (size_t e0 = 0; e0 < t.B; e0 += x.E) {
         const unsigned E = (unsigned)std::min<size_t>(x.E, t.B - e0);
-        ck(cudaEventRecord(ev[0], st), "rec");
-        fx_launch_k1x(x, t.a + e0 * per, t.b + e0 * per, 0, E);
-        ck(cudaEventRecord(ev[1], st), "rec");
-        fx_launch_k2(x, E);
-        ck(cudaEventRecord(ev[2], st), "rec");
-        if (x.k4_tc) {
-            ck(cudaEventRecord(ev[3], st), "rec");
-            fx_launch_k4t(x, t.c1 + e0 * per, 0, E);
-        } else if (x.fuse4) {
-            ck(cudaEventRecord(ev[3], st), "rec");
-            fx_launch_k4f(x, t.c1 + e0 * per, 0, E);
-        } else {
-            fx_launch_k4a(x, E);
-            ck(cudaEventRecord(ev[3], st), "rec");
-            fx_launch_k4b(x, t.c1 + e0 * per, 0, E);
+        std::vector<cudaEvent_t> ev;
+        std::vector<int> ty;                               // kernel class that ends at ev[k+1]
+        auto mark = [&](int cls) {
+            cudaEvent_t e;
+            ck(cudaEventCreate(&e), "event");
+            ck(cudaEventRecord(e, st), "rec");
+            ev.push_back(e);
+            if (cls >= 0) ty.push_back(cls);
+        };
+        mark(-1);
+        for (unsigned su = 0; su < nsub; ++su) {
+            Sub sb;
+            sb.ps = su * x.Rs0; sb.Rs = std::min(x.Rs0, x.R - sb.ps);
+            sb.first = su == 0; sb.last = su + 1 == nsub;
+            fx_launch_k1x(x, t.a + e0 * per, t.b + e0 * per, 0, E, sb);
+            mark(0);
+            fx_launch_k2(x, E, sb);
+            mark(1);
+            if (x.k4_tc) {
+                fx_launch_k4t(x, t.c1 + e0 * per, 0, E, sb);
+                mark(3);
+            } else if (x.fuse4 || nsub > 1) {
+                fx_launch_k4f(x, t.c1 + e0 * per, 0, E, sb);
+                mark(3);
+            } else {
+                fx_launch_k4a(x, E);
+                mark(2);
+                fx_launch_k4b(x, t.c1 + e0 * per, 0, E);
+                mark(3);
+            }
         }
-        ck(cudaEventRecord(ev[4], st), "rec");
-        ck(cudaEventSynchronize(ev[4]), "sync");
-        for (int k = 0; k < 4; ++k) {
-            float ms = 0; ck(cudaEventElapsedTime(&ms, ev[k], ev[k + 1]), "elapsed");
-            sum[k] += ms;
+        ck(cudaEventSynchronize(ev.back()), "sync");
+        for (size_t k = 0; k + 1 < ev.size(); ++k) {
+            float ms = 0;
+            ck(cudaEventElapsedTime(&ms, ev[k], ev[k + 1]), "elapsed");
+            sum[ty[k]] += ms;
         }
+        for (auto& e : ev) cudaEventDestroy(e);
     }
-    (void)t0; (void)t1;
     for (int k = 0; k < 4; ++k) { total += sum[k]; if (parts) parts[k] = sum[k]; }
-    for (auto& e : ev) cudaEventDestroy(e);
-    cudaEventDestroy(t0); cudaEventDestroy(t1);
     return total;
+}
+#endif
+
+#ifdef FHERMA_CPU_EMU
+double fx_time_total(State* s, const TestBatch& t) { (void)s; (void)t; return 0; }
+#else
+// Milliseconds the way the real run behaves: all launches queued, one wait at the end.
+double fx_time_total(State* s, const TestBatch& t) {
+    FastCtx& x = s->fx;
+    cudaStream_t st = (cudaStream_t)x.stream;
+    cudaEvent_t a, b;
+    ck(cudaEventCreate(&a), "event"); ck(cudaEventCreate(&b), "event");
+    ck(cudaEventRecord(a, st), "rec");
+    run_fast(s, t.a, t.b, t.c1, t.B);
+    ck(cudaEventRecord(b, st), "rec");
+    ck(cudaEventSynchronize(b), "sync");
+    float ms = 0;
+    ck(cudaEventElapsedTime(&ms, a, b), "elapsed");
+    cudaEventDestroy(a); cudaEventDestroy(b);
+    return ms;
 }
 #endif
 
@@ -2659,6 +2796,47 @@ bool fx_matches(State* s, TestBatch& t, std::string& why) {
     d2h(r1.data(), t.c1, r1.size() * sizeof(u32));
     if (r0 != r1) { why = "fast result differs from the verified pipeline"; return false; }
     return true;
+}
+
+// Same comparison, against the reference result already stored in t.c0.
+bool fx_check(State* s, TestBatch& t, std::string& why) {
+    try {
+        run_fast(s, t.a, t.b, t.c1, t.B);
+        dsync();
+    } catch (const std::exception& ex) { why = ex.what(); return false; }
+    std::vector<u32> r0(t.B * t.per), r1(t.B * t.per);
+    d2h(r0.data(), t.c0, r0.size() * sizeof(u32));
+    d2h(r1.data(), t.c1, r1.size() * sizeof(u32));
+    if (r0 != r1) { why = "fast result differs from the verified pipeline"; return false; }
+    return true;
+}
+
+// Prime subsets must reproduce the verified result.  Returns the largest S in 1..4 whose configuration
+// (all of 2..S) matched; the current kernel choices (and, with all_variants, every combination) are used.
+unsigned fx_verify_subsets(State* s, TestBatch& t, std::string& why, bool all_variants) {
+    FastCtx& x = s->fx;
+    if (s->L + 3 > (x.NDP | 1u) || s->L + 3 > fast::kDsw) return 1;      // the partial value must fit a smem row
+    const bool k1s = x.k1_tc, k4s = x.k4_tc;
+    const unsigned S0 = x.S;
+    unsigned good = 1, last_nsub = 1;
+    for (unsigned sv = 2; sv <= 4; ++sv) {
+        x.set_subsets(sv);
+        if (x.nsub() == last_nsub) { good = sv; continue; }               // identical to the previous split
+        last_nsub = x.nsub();
+        bool ok = true;
+        for (int combo = 0; combo < (all_variants ? 4 : 1) && ok; ++combo) {
+            if (all_variants) { x.k1_tc = k1s && (combo & 1); x.k4_tc = k4s && (combo & 2); }
+            if (!fx_check(s, t, why)) {
+                ok = false;
+                why = "subsets S=" + std::to_string(sv) + (x.k4_tc ? " tc4" : " fused4") + (x.k1_tc ? " tc1: " : " alu1: ") + why;
+            }
+        }
+        if (!ok) break;
+        good = sv;
+    }
+    x.k1_tc = k1s; x.k4_tc = k4s;
+    x.set_subsets(S0);
+    return good;
 }
 
 // Verify the fast path against the old one, then pick the launch shape by timing.
@@ -2693,9 +2871,9 @@ void fast_tune(State* s, unsigned W, unsigned B) {
                 if (elapsed() > 40.0) continue;               // bound the time spent tuning
                 x.fuse4 = fz != 0; x.E = Es[ei]; x.nt2 = std::max<unsigned>(1, x.TILE / divs[di]);
                 try {
-                    fx_time_ms(s, t, nullptr);                // warm up
+                    fx_time_total(s, t);                // warm up
                     double m = 1e30;
-                    for (int rep = 0; rep < 3; ++rep) m = std::min(m, fx_time_ms(s, t, nullptr));
+                    for (int rep = 0; rep < 3; ++rep) m = std::min(m, fx_time_total(s, t));
                     if (m < best[fz].ms) { best[fz].ms = m; best[fz].E = x.E; best[fz].nt2 = x.nt2; }
                 } catch (const std::exception&) { cudaGetLastError(); }
             }
@@ -2719,13 +2897,13 @@ void fast_tune(State* s, unsigned W, unsigned B) {
     {   // tensor-core conversion: kept only if it is faster and reproduces the verified result
         x.k1_tc = false;
         double m0 = 1e30;
-        for (int rep = 0; rep < 3; ++rep) m0 = std::min(m0, fx_time_ms(s, t, nullptr));
+        for (int rep = 0; rep < 3; ++rep) m0 = std::min(m0, fx_time_total(s, t));
         x.k1_tc = true;
         x.tc_base_ms = m0 / t.B;
         try {
-            fx_time_ms(s, t, nullptr);
+            fx_time_total(s, t);
             double m1 = 1e30;
-            for (int rep = 0; rep < 3; ++rep) m1 = std::min(m1, fx_time_ms(s, t, nullptr));
+            for (int rep = 0; rep < 3; ++rep) m1 = std::min(m1, fx_time_total(s, t));
             x.tc1_ms = m1 / t.B;
             std::string w3;
             if (m1 >= m0 * 0.98) { x.k1_tc = false; x.tc1_status = 1; }
@@ -2737,18 +2915,23 @@ void fast_tune(State* s, unsigned W, unsigned B) {
     {   // tensor-core CRT: same rule
         x.k4_tc = false;
         double m0 = 1e30;
-        for (int rep = 0; rep < 3; ++rep) m0 = std::min(m0, fx_time_ms(s, t, nullptr));
+        for (int rep = 0; rep < 3; ++rep) m0 = std::min(m0, fx_time_total(s, t));
         x.k4_tc = true;
         try {
-            fx_time_ms(s, t, nullptr);
+            fx_time_total(s, t);
             double m1 = 1e30;
-            for (int rep = 0; rep < 3; ++rep) m1 = std::min(m1, fx_time_ms(s, t, nullptr));
+            for (int rep = 0; rep < 3; ++rep) m1 = std::min(m1, fx_time_total(s, t));
             x.tc4_ms = m1 / t.B;
             std::string w4;
             if (m1 >= m0 * 0.98) { x.k4_tc = false; x.tc4_status = 1; }
             else if (!fx_matches(s, t, w4)) { x.k4_tc = false; x.tc4_status = 2; }
             else x.tc4_status = 4;
         } catch (const std::exception&) { cudaGetLastError(); x.k4_tc = false; x.tc4_status = 3; }
+    }
+    {   // prime subsets: which splits reproduce the verified result with the chosen kernels
+        std::string ws;                           // t.c0 holds the verified reference since the first fx_matches
+        x.Smax = fx_verify_subsets(s, t, ws, false);
+        if (x.Smax < 4 && !ws.empty() && x.note.empty()) x.note = ws;
     }
     double parts[4] = {0, 0, 0, 0};
     double tot = 1e30;
@@ -2788,12 +2971,154 @@ void fast_tune(State* s, unsigned W, unsigned B) {
     if (!fx_matches(s, t, why)) { x.ok = false; x.note = "tensor-core k1: " + why; free_test_batch(t); return; }
     x.k4_tc = true;
     if (!fx_matches(s, t, why)) { x.ok = false; x.note = "tensor-core k4: " + why; free_test_batch(t); return; }
+    {   // emulation: prime subsets with every kernel combination
+        std::string ws;
+        x.Smax = fx_verify_subsets(s, t, ws, true);
+        if (x.Smax < 4) { x.ok = false; x.note = ws; free_test_batch(t); return; }
+    }
+    x.set_subsets(1); x.k4_tc = true;
 #endif
     free_test_batch(t);
 }
 
-// The chosen configuration on the whole batch (the autotune batch is much smaller),
-// measured per kernel; the result goes to the log and to the metrics.
+// The group size, prime subsets, tensor-core kernels, thread count and L2 pinning interact with wave
+// quantisation and cache reuse, which look different at the real batch size than on the small autotune
+// batch: sweep them again on the whole batch (asynchronously, like the real run).  Every accepted change
+// is verified against the old pipeline on real data; a rejected one is simply not taken.
+void fast_refine_full(State* s, unsigned B, unsigned W) {
+#ifndef FHERMA_CPU_EMU
+    FastCtx& x = s->fx;
+    if (!x.ok || B < 16) return;
+    const auto t_start = std::chrono::steady_clock::now();
+    struct Knobs { unsigned E, nt2, S; bool l2, k1, k4; };
+    auto cur = [&]() { return Knobs{x.E, x.nt2, x.S, x.l2win, x.k1_tc, x.k4_tc}; };
+    auto apply = [&](const Knobs& k) {
+        x.E = k.E; x.nt2 = k.nt2; x.set_subsets(k.S); x.k1_tc = k.k1; x.k4_tc = k.k4;
+        if (x.l2win != k.l2) { try { fx_set_l2(s, k.l2); } catch (...) { cudaGetLastError(); } }
+    };
+    const Knobs k0 = cur();
+    TestBatch tv;
+    bool have_tv = false;
+    try {
+        const size_t per = (size_t)s->N * s->L;
+        std::vector<u32> pat(8 * per);
+        u64 st = 0x13198A2E03707344ull;
+        const unsigned topbits = s->W - 32 * (s->L - 1);
+        const u32 topmask = (1u << (topbits - 1)) - 1;
+        for (size_t i = 0; i < pat.size(); ++i) {
+            st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+            pat[i] = (u32)(st >> 16);
+            if (i % s->L == s->L - 1) pat[i] &= topmask;
+        }
+        u32* tmp = (u32*)dmalloc(pat.size() * sizeof(u32));
+        h2d(tmp, pat.data(), pat.size() * sizeof(u32));
+        for (size_t e0 = 0; e0 < B; e0 += 8) {
+            const size_t cnt = std::min<size_t>(8, B - e0);
+            ck(cudaMemcpy(s->d_a + e0 * per, tmp, cnt * per * sizeof(u32), cudaMemcpyDeviceToDevice), "fill a");
+            ck(cudaMemcpy(s->d_b + e0 * per, tmp, cnt * per * sizeof(u32), cudaMemcpyDeviceToDevice), "fill b");
+        }
+        dfree(tmp);
+        TestBatch tf;
+        tf.a = s->d_a; tf.b = s->d_b; tf.c1 = s->d_c; tf.B = B; tf.per = per;
+        make_test_inputs(s, W, tv, 3);
+        have_tv = true;
+        run_old(s, tv.a, tv.b, tv.c0, tv.B); dsync();        // the reference, once
+        auto verified = [&]() { std::string why; return fx_check(s, tv, why); };
+        auto timeit = [&]() {
+            fx_time_total(s, tf);
+            double m = 1e30;
+            for (int r = 0; r < 2; ++r) m = std::min(m, fx_time_total(s, tf));
+            return m;
+        };
+        double best = timeit();
+        Knobs bestk = cur();
+
+        // prime subsets x group size: smaller working sets stay in L2 instead of going through DRAM
+        auto sweep_se = [&]() {
+            struct Cand { double ms; unsigned E, S; };
+            std::vector<Cand> cands;
+            const unsigned Es[4] = {1, 2, 4, 8};
+            const Knobs keep = cur();
+            unsigned last_nsub = 0;
+            for (unsigned Sv = 1; Sv <= x.Smax && Sv <= 4; ++Sv) {
+                x.set_subsets(Sv);
+                if (Sv > 1 && x.nsub() == last_nsub) continue;      // same split as the previous S
+                last_nsub = x.nsub();
+                for (int ei = 0; ei < 4; ++ei) {
+                    x.E = Es[ei];
+                    try {
+                        const double m = timeit();
+                        x.sweep[Sv - 1][ei] = m;
+                        cands.push_back({m, Es[ei], Sv});
+                    } catch (const std::exception&) { cudaGetLastError(); }
+                }
+            }
+            apply(keep);
+            std::sort(cands.begin(), cands.end(), [](const Cand& p, const Cand& q) { return p.ms < q.ms; });
+            for (const Cand& c : cands) {
+                if (!(c.ms < best * 0.99)) break;
+                Knobs k = bestk; k.E = c.E; k.S = c.S;
+                apply(k);
+                if (verified()) { best = c.ms; bestk = k; return; }
+            }
+            apply(bestk);
+        };
+        sweep_se();
+
+        // tensor-core kernels: they matter once the memory traffic is lower
+        for (int which = 0; which < 2; ++which) {
+            Knobs k = bestk;
+            if (which == 0) { if (x.tc1_status == 3) continue; k.k1 = !k.k1; }
+            else            { if (x.tc4_status == 3) continue; k.k4 = !k.k4; }
+            apply(k);
+            try {
+                const double m = timeit();
+                if (m < best * 0.98 && verified()) { best = m; bestk = k; }
+            } catch (const std::exception&) { cudaGetLastError(); }
+            apply(bestk);
+        }
+        if (bestk.k1 != k0.k1 || bestk.k4 != k0.k4) sweep_se();     // the balance changed: look again
+
+        // L2 pinning of the twiddle table
+        try {
+            Knobs k = bestk; k.l2 = !k.l2;
+            apply(k);
+            const double m = timeit();
+            if (m < best * 0.99) { best = m; bestk = k; }
+            apply(bestk);
+        } catch (const std::exception&) { cudaGetLastError(); apply(bestk); }
+        // threads of the NTT kernel
+        {
+            const unsigned divs[3] = {8, 16, 32};
+            for (unsigned dv : divs) {
+                const unsigned nt = std::max<unsigned>(1, x.TILE / dv);
+                if (nt == bestk.nt2) continue;
+                Knobs k = bestk; k.nt2 = nt;
+                apply(k);
+                try {
+                    const double m = timeit();
+                    if (m < best * 0.99 && verified()) { best = m; bestk = k; }
+                } catch (const std::exception&) { cudaGetLastError(); }
+                apply(bestk);
+            }
+        }
+        apply(bestk);
+        if (!verified()) throw std::runtime_error("refined configuration rejected");
+        // the best group size without subsets, for the diagnostic comparison
+        unsigned eb = 0; double mb = 1e30;
+        for (int ei = 0; ei < 4; ++ei) if (x.sweep[0][ei] > 0 && x.sweep[0][ei] < mb) { mb = x.sweep[0][ei]; eb = 1u << ei; }
+        x.E_base = eb;
+    } catch (const std::exception&) {
+        cudaGetLastError();
+        apply(k0);
+    }
+    if (have_tv) free_test_batch(tv);
+    x.init_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+#else
+    (void)s; (void)B; (void)W;
+#endif
+}
+
 void fast_profile_full(State* s, unsigned B) {
 #ifndef FHERMA_CPU_EMU
     FastCtx& x = s->fx;
@@ -2827,7 +3152,18 @@ void fast_profile_full(State* s, unsigned B) {
             double pp[4]; const double m = fx_time_ms(s, tf, pp);
             if (m < best) { best = m; for (int k = 0; k < 4; ++k) parts[k] = pp[k]; }
         }
-        x.full_k1 = parts[0]; x.full_k2 = parts[1]; x.full_k4a = parts[2]; x.full_k4b = parts[3]; x.full_total = best;
+        x.full_k1 = parts[0]; x.full_k2 = parts[1]; x.full_k4a = parts[2]; x.full_k4b = parts[3];
+        { double ta = 1e30; for (int r = 0; r < 2; ++r) ta = std::min(ta, fx_time_total(s, tf)); x.full_total = ta; }   // asynchronous, like the run
+        if (x.S > 1 && x.E_base > 0) {                     // the same profile without subsets, for comparison
+            const unsigned E1 = x.E, S1 = x.S;
+            x.E = x.E_base; x.set_subsets(1);
+            try {
+                double pb[4]; fx_time_ms(s, tf, nullptr);
+                double bb = 1e30;
+                for (int rep = 0; rep < 2; ++rep) { const double m = fx_time_ms(s, tf, pb); if (m < bb) { bb = m; x.prof_base[0] = pb[0]; x.prof_base[1] = pb[1]; x.prof_base[2] = pb[2] + pb[3]; } }
+            } catch (const std::exception&) { cudaGetLastError(); }
+            x.E = E1; x.set_subsets(S1);
+        }
     } catch (const std::exception&) { cudaGetLastError(); }
 #else
     (void)s; (void)B;
@@ -2999,6 +3335,7 @@ void* fherma_init(const fherma::Point& pt) {
             }
             fast_build(s, q, pt.W);
             fast_tune(s, pt.W, std::max<unsigned>(1, pt.B));
+            fast_refine_full(s, std::max<unsigned>(1, pt.B), pt.W);
             fast_profile_full(s, std::max<unsigned>(1, pt.B));
         } catch (const std::exception& ex) {
             s->fx.ok = false;
@@ -3011,8 +3348,8 @@ void* fherma_init(const fherma::Point& pt) {
         s->fx.note = "shape not supported by the fast path";
     }
     if (!s->fx.ok) fprintf(stderr, "[polymul] fast path off: %s\n", s->fx.note.c_str());
-    else fprintf(stderr, "[polymul] fast path on: R=%u E=%u k2_threads=%u fused_k4=%d tensor_k1=%d tensor_k4=%d l2win=%d  ms/elem: k1=%.3f k2=%.3f k4a=%.3f k4b=%.3f total=%.3f (alu-k1 total %.3f, old pipeline %.3f)\n",
-                 s->fx.R, s->fx.E, s->fx.nt2, (int)s->fx.fuse4, (int)s->fx.k1_tc, (int)s->fx.k4_tc, (int)s->fx.l2win, s->fx.ms_k1, s->fx.ms_k2, s->fx.ms_k4a, s->fx.ms_k4b, s->fx.ms_total, s->fx.ms_k1_alu, s->fx.ms_old);
+    else fprintf(stderr, "[polymul] fast path on: R=%u E=%u S=%u k2_threads=%u fused_k4=%d tensor_k1=%d tensor_k4=%d l2win=%d  ms/elem: k1=%.3f k2=%.3f k4a=%.3f k4b=%.3f total=%.3f (alu-k1 total %.3f, old pipeline %.3f)\n",
+                 s->fx.R, s->fx.E, s->fx.S, s->fx.nt2, (int)s->fx.fuse4, (int)s->fx.k1_tc, (int)s->fx.k4_tc, (int)s->fx.l2win, s->fx.ms_k1, s->fx.ms_k2, s->fx.ms_k4a, s->fx.ms_k4b, s->fx.ms_total, s->fx.ms_k1_alu, s->fx.ms_old);
     {
         const FastCtx& f = s->fx;
         fprintf(stderr, "[polymul] full-batch profile (B=%u, ms): k1=%.2f k2=%.2f k4a=%.2f k4b(or fused k4)=%.2f total=%.2f; tensor-core trials k1=%d k4=%d\n",
@@ -3022,15 +3359,15 @@ void* fherma_init(const fherma::Point& pt) {
     {   // diagnostic build: abort init and carry the numbers in the error message
         const FastCtx& f = s->fx;
         char buf[1400];
-        snprintf(buf, sizeof buf,
-            "DIAG fast=%d R=%u E=%u nt2=%u fz=%d tc1=%d tc4=%d l2=%d|FULL ms k1=%.1f k2=%.1f k4a=%.1f k4=%.1f tot=%.1f|"
-            "tc(1slow 2bad 3err 4used) k1=%d %.3f/%.3f k4=%d %.3f|B8 ms/el aluK1=%.3f tot=%.3f old=%.3f|"
-            "sm=%d mhz=%.0f imadw=%.1f imad=%.1f iadd=%.1f ffma=%.1f mma=%.2f dram=%.0f|%.40s",
-            (int)f.ok, f.R, f.E, f.nt2, (int)f.fuse4, (int)f.k1_tc, (int)f.k4_tc, (int)f.l2win,
-            f.full_k1, f.full_k2, f.full_k4a, f.full_k4b, f.full_total,
-            f.tc1_status, f.tc1_ms, f.tc_base_ms, f.tc4_status, f.tc4_ms,
-            f.ms_k1_alu, f.ms_total, f.ms_old, f.b_sms, f.b_mhz, f.b_imadwide, f.b_imad32, f.b_iadd, f.b_ffma, f.b_mma, f.b_dram,
-            f.note.c_str());
+        int n = snprintf(buf, sizeof buf, "v5 ok%d E%u S%u nt%u fz%d tc%d%d l2%d Sm%u|sw", (int)f.ok, f.E, f.S, f.nt2, (int)f.fuse4,
+                         (int)f.k1_tc, (int)f.k4_tc, (int)f.l2win, f.Smax);
+        for (int si = 0; si < 4; ++si) {
+            n += snprintf(buf + n, sizeof buf - n, " S%d:", si + 1);
+            for (int ei = 0; ei < 4; ++ei) n += snprintf(buf + n, sizeof buf - n, ei ? "/%.1f" : "%.1f", f.sweep[si][ei]);
+        }
+        n += snprintf(buf + n, sizeof buf - n, "|F k1=%.1f k2=%.1f k4=%.1f t=%.1f|b E%u k1=%.1f k2=%.1f k4=%.1f|i=%.1fs old=%.2f %.30s",
+                      f.full_k1, f.full_k2, f.full_k4a + f.full_k4b, f.full_total, f.E_base, f.prof_base[0], f.prof_base[1], f.prof_base[2],
+                      f.init_s, f.ms_old, f.note.c_str());
         s->diag = buf;
     }
 #endif
@@ -3113,7 +3450,7 @@ void fherma_free(void* state) {
     xfer_teardown(s);
     dfree(s->d_a); dfree(s->d_b); dfree(s->d_c);
     dfree(s->d_ra); dfree(s->d_rb);
-    dfree(s->fx.ra); dfree(s->fx.rb); dfree(s->fx.vbuf);
+    dfree(s->fx.ra); dfree(s->fx.rb); dfree(s->fx.vbuf); dfree(s->fx.accb); dfree(s->fx.vacc);
 #ifndef FHERMA_CPU_EMU
     if (s->fx.stream) cudaStreamDestroy((cudaStream_t)s->fx.stream);
 #endif
@@ -3143,6 +3480,7 @@ std::vector<std::pair<std::string, double>> fherma_metrics(void* state) {
     m.emplace_back("dev_dram_copy_gbps", x.b_dram);
     m.emplace_back("rns_primes", (double)x.R);
     m.emplace_back("elems_per_launch", (double)x.E);
+    m.emplace_back("prime_subsets", (double)x.S);
     m.emplace_back("k4_fused", x.fuse4 ? 1.0 : 0.0);
     m.emplace_back("k1_tensor_core", x.k1_tc ? 1.0 : 0.0);
     m.emplace_back("k4_tensor_core", x.k4_tc ? 1.0 : 0.0);
