@@ -1029,19 +1029,18 @@ DEV void fwd_pass(const K2Ctx& c, unsigned lt, bool from_g) {
             unsigned base, dsh, q0;
             unit_geo<K>(c, lt, w, base, dsh, q0);
             u32 xa[1 << K], xb[1 << K];
+            const unsigned P = padi(base), S = (1u << dsh) + ((1u << dsh) >> 3);   // padded address of element j: P + j*S
 #pragma unroll
             for (int j = 0; j < (1 << K); ++j) {
-                const unsigned pos = base + ((unsigned)j << dsh);
-                xa[j] = from_g ? c.gA[pos] : c.sA[padi(pos)];
-                xb[j] = from_g ? c.gB[pos] : c.sB[padi(pos)];
+                xa[j] = from_g ? c.gA[base + ((unsigned)j << dsh)] : c.sA[P + (unsigned)j * S];
+                xb[j] = from_g ? c.gB[base + ((unsigned)j << dsh)] : c.sB[P + (unsigned)j * S];
             }
             net_fwd<K>(xa, tw[u], tws[u], c.p, c.p2);
             net_fwd<K>(xb, tw[u], tws[u], c.p, c.p2);
 #pragma unroll
             for (int j = 0; j < (1 << K); ++j) {
-                const unsigned pos = base + ((unsigned)j << dsh);
-                c.sA[padi(pos)] = xa[j];
-                c.sB[padi(pos)] = xb[j];
+                c.sA[P + (unsigned)j * S] = xa[j];
+                c.sB[P + (unsigned)j * S] = xb[j];
             }
         }
     }
@@ -1058,11 +1057,11 @@ DEV void turn_pass(const K2Ctx& c, unsigned lt, bool from_g, bool to_g) {
         tw_load<K>(tw, tws, c.psi, c.psis, q0);                          // forward
         tw_load_rev<K>(twr, twrs, c.psi, c.psis, q0, c.N >> (lt + 1));   // inverse
         u32 xa[1 << K], xb[1 << K];
+        const unsigned P = padi(base), S = (1u << dsh) + ((1u << dsh) >> 3);
 #pragma unroll
         for (int j = 0; j < (1 << K); ++j) {
-            const unsigned pos = base + ((unsigned)j << dsh);
-            xa[j] = from_g ? c.gA[pos] : c.sA[padi(pos)];
-            xb[j] = from_g ? c.gB[pos] : c.sB[padi(pos)];
+            xa[j] = from_g ? c.gA[base + ((unsigned)j << dsh)] : c.sA[P + (unsigned)j * S];
+            xb[j] = from_g ? c.gB[base + ((unsigned)j << dsh)] : c.sB[P + (unsigned)j * S];
         }
         net_fwd<K>(xa, tw, tws, c.p, c.p2);
         net_fwd<K>(xb, tw, tws, c.p, c.p2);
@@ -1071,8 +1070,7 @@ DEV void turn_pass(const K2Ctx& c, unsigned lt, bool from_g, bool to_g) {
         net_inv_f<K>(xa, twr, twrs, c.p, c.p2);
 #pragma unroll
         for (int j = 0; j < (1 << K); ++j) {
-            const unsigned pos = base + ((unsigned)j << dsh);
-            if (to_g) c.gA[pos] = xa[j]; else c.sA[padi(pos)] = xa[j];
+            if (to_g) c.gA[base + ((unsigned)j << dsh)] = xa[j]; else c.sA[P + (unsigned)j * S] = xa[j];
         }
     }
 }
@@ -1098,13 +1096,13 @@ DEV void inv_pass(const K2Ctx& c, unsigned lt, bool to_g) {
             unsigned base, dsh, q0;
             unit_geo<K>(c, lt, w, base, dsh, q0);
             u32 xa[1 << K];
+            const unsigned P = padi(base), S = (1u << dsh) + ((1u << dsh) >> 3);
 #pragma unroll
-            for (int j = 0; j < (1 << K); ++j) xa[j] = c.sA[padi(base + ((unsigned)j << dsh))];
+            for (int j = 0; j < (1 << K); ++j) xa[j] = c.sA[P + (unsigned)j * S];
             net_inv_f<K>(xa, tw[u], tws[u], c.p, c.p2);
 #pragma unroll
             for (int j = 0; j < (1 << K); ++j) {
-                const unsigned pos = base + ((unsigned)j << dsh);
-                if (to_g) c.gA[pos] = xa[j]; else c.sA[padi(pos)] = xa[j];
+                if (to_g) c.gA[base + ((unsigned)j << dsh)] = xa[j]; else c.sA[P + (unsigned)j * S] = xa[j];
             }
         }
     }
