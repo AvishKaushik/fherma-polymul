@@ -142,6 +142,7 @@ using emu::uint2;
 #define __launch_bounds__(...)
 #define __ldg(p) (*(p))
 #define __ldcs(p) (*(p))
+#define FH_PREFETCH_L2(p) ((void)(p))
 #define clock64() 0ll
 inline unsigned __float_as_uint(float f) { unsigned u; std::memcpy(&u, &f, 4); return u; }
 #define __stcs(p, v) (*(p) = (v))
@@ -150,6 +151,7 @@ inline unsigned __float_as_uint(float f) { unsigned u; std::memcpy(&u, &f, 4); r
 #include <cuda_runtime.h>
 #define HD __host__ __device__
 #define DEV __device__ __forceinline__
+#define FH_PREFETCH_L2(p) asm volatile("prefetch.global.L2 [%0];" ::"l"(p))
 #define DYN_SMEM(type, name)                                                   \
     extern __shared__ __align__(16) unsigned char fh_smem_raw[];               \
     type* name = reinterpret_cast<type*>(fh_smem_raw)
@@ -1063,6 +1065,28 @@ DEV void inv_pass(const K2Ctx& c, unsigned lt, bool to_g) {
     }
 }
 
+// Prefetch (into L2) the twiddles a later pass of this thread will load.
+template <int K>
+DEV void pf_pass(const K2Ctx& c, unsigned lt, bool inverse) {
+    const unsigned U = c.TILE >> K;
+    for (unsigned w = c.tid; w < U; w += c.NT) {
+        unsigned base, dsh, q0;
+        unit_geo<K>(c, lt, w, base, dsh, q0);
+        const unsigned qq = inverse ? 3 * (c.N >> (lt + 1)) - q0 - 1 : q0;
+#pragma unroll
+        for (int s = 0; s < K; ++s) {
+            const unsigned idx = qq << s;
+            FH_PREFETCH_L2(c.psi + idx);
+            FH_PREFETCH_L2(c.psis + idx);
+        }
+    }
+}
+DEV void pf_dispatch(const K2Ctx& c, unsigned lt, unsigned k, bool inverse) {
+    if (k == 3) pf_pass<3>(c, lt, inverse);
+    else if (k == 2) pf_pass<2>(c, lt, inverse);
+    else pf_pass<1>(c, lt, inverse);
+}
+
 // grid (E, N/TILE, R), block NT.  In place: the tile of a becomes the product.
 __global__ void __launch_bounds__(512, 1)
 k2_ntt(u32* __restrict__ ra, u32* __restrict__ rb, FT T) {
@@ -1086,6 +1110,11 @@ k2_ntt(u32* __restrict__ ra, u32* __restrict__ rb, FT T) {
     // forward passes before the turn
     for (unsigned pi = 0; pi + 1 < npass; ++pi) {
         const unsigned k = pass_k(pi, n8, r, npass);
+        {   // next pass: forward twiddles (and, for the turn pass, the inverse ones too)
+            const unsigned kn = pass_k(pi + 1, n8, r, npass);
+            pf_dispatch(c, lt - k, kn, false);
+            if (pi + 2 == npass) pf_dispatch(c, lt - k, kn, true);
+        }
         if (k == 3) fwd_pass<3>(c, lt, pi == 0);
         else if (k == 2) fwd_pass<2>(c, lt, pi == 0);
         else fwd_pass<1>(c, lt, pi == 0);
@@ -1099,6 +1128,10 @@ k2_ntt(u32* __restrict__ ra, u32* __restrict__ rb, FT T) {
         unsigned sumk = 0;
         for (unsigned j = 0; j < pi; ++j) sumk += pass_k(j, n8, r, npass);
         const unsigned ltp = c.S - 1 - sumk;
+        if (pi > 0) {   // the next (smaller-span) inverse pass
+            const unsigned kp = pass_k(pi - 1, n8, r, npass);
+            pf_dispatch(c, ltp + kp, kp, true);
+        }
         __syncthreads();
         if (k == 3) inv_pass<3>(c, ltp, pi == 0);
         else if (k == 2) inv_pass<2>(c, ltp, pi == 0);
