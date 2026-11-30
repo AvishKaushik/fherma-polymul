@@ -2674,15 +2674,9 @@ static void load_inputs(State* s, const fherma::Inputs& in) {
     const size_t words = in.a.data.size();
     if (words == 0 || words % per != 0 || in.b.data.size() != words)
         throw std::runtime_error("unexpected input size");
-    if (words > s->cap) {   // not expected: the buffers are sized in fherma_init
-        dfree(s->d_a); dfree(s->d_b); dfree(s->d_c);
-        s->d_a = s->d_b = s->d_c = nullptr;
-        s->cap = 0;
-        s->d_a = (u32*)dmalloc(words * sizeof(u32));
-        s->d_b = (u32*)dmalloc(words * sizeof(u32));
-        s->d_c = (u32*)dmalloc(words * sizeof(u32));
-        s->cap = words;
-    }
+    // The device buffers were allocated in fherma_init from the batch size of the point;
+    // h2d only copies.
+    if (words > s->cap) throw std::runtime_error("input is larger than the batch announced in the point");
     xfer_h2d(s, s->d_a, in.a.data.data(), words);
     xfer_h2d(s, s->d_b, in.b.data.data(), words);
     s->words = words;
