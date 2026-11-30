@@ -508,6 +508,7 @@ struct FT {                          // tables, passed to kernels by value
     const u32* cbT;                          // [4][Rp][224] bytes: byte t of 2^(8e+32) mod p (tensor-core K1)
     const u32* mT;                           // [4][72][128] bytes: byte t of the CRT digit (tensor-core K4)
     unsigned N, R, L, D, ND, NDP, TILE, tileLog, Rp;
+    u32 delta, W;                            // delta = 2^W - q if it fits in 32 bits and W >= 72, else 0
 };
 
 __constant__ u32 c_conv[128 * 64];   // [prime][digit] = 2^(28 d + 32) mod p
@@ -687,6 +688,49 @@ HD inline void barrett_tail(const u32* t, unsigned L, const u32* qv, const u32* 
         }
     }
     for (unsigned j = 0; j < L; ++j) out[j] = r[j];
+}
+
+
+// Reduction of t (value < 2^(W+38)) modulo q = 2^W - delta, delta < 2^32, W >= 72:
+// 2^W == delta (mod q), so the part above bit W folds back with one small multiply.
+HD inline void fold_tail(u32* t, unsigned L, unsigned W, u32 delta, const u32* qv, u32* out) {
+    const unsigned lw = W >> 5, sw = W & 31;
+    u64 H = ((((u64)t[lw + 1]) << 32) | t[lw]) >> sw;                   // bits W .. W+63 of t
+    if (sw) H |= (u64)t[lw + 2] << (64 - sw);
+    t[lw] = sw ? (t[lw] & ((1u << sw) - 1)) : 0u;
+    t[lw + 1] = 0; t[lw + 2] = 0;
+    // t += H * delta   (H < 2^40)
+    const u64 m0 = (u64)(u32)H * delta;
+    const u64 m1 = (u64)(u32)(H >> 32) * delta + (m0 >> 32);
+    u64 s0 = (u64)t[0] + (u32)m0;                        t[0] = (u32)s0;
+    u64 s1 = (u64)t[1] + (u32)m1 + (s0 >> 32);           t[1] = (u32)s1;
+    u64 s2 = (u64)t[2] + (u32)(m1 >> 32) + (s1 >> 32);   t[2] = (u32)s2;
+    u64 c = s2 >> 32;
+    for (unsigned j = 3; c && j < L + 3; ++j) { const u64 sj = (u64)t[j] + c; t[j] = (u32)sj; c = sj >> 32; }
+    // the sum is below 2^W + 2^70: at most one more fold (bit W set)
+    if ((t[lw] >> sw) & 1u) {
+        t[lw] &= ~(1u << sw);
+        u64 cc = delta;
+        for (unsigned j = 0; cc && j < L + 3; ++j) { const u64 sj = (u64)t[j] + cc; t[j] = (u32)sj; cc = sj >> 32; }
+    }
+    // now t < 2^W < 2q : subtract q once if t >= q
+    bool ge = true;
+    for (int j = (int)L - 1; j >= 0; --j) {
+        if (t[j] != qv[j]) { ge = t[j] > qv[j]; break; }
+    }
+    if (ge) {
+        u64 borrow = 0;
+        for (unsigned j = 0; j < L; ++j) {
+            const u64 cur = (u64)t[j] - qv[j] - borrow;
+            t[j] = (u32)cur;
+            borrow = (cur >> 63) & 1;
+        }
+    }
+    for (unsigned j = 0; j < L; ++j) out[j] = t[j];
+}
+HD inline void reduce_tail(u32* t, unsigned L, const FT& T, u32* out) {
+    if (T.delta) fold_tail(t, L, T.W, T.delta, T.qv, out);
+    else barrett_tail(t, L, T.qv, T.mu, out);
 }
 
 // ---------------------------------------------------------------------- K1
@@ -1274,7 +1318,7 @@ k4b_crt(const u32* __restrict__ y, const u32* __restrict__ vin, u32* __restrict_
         }
         if (nb > 0) t[nl++] = (u32)buf;
         u32 r[kMaxL + 2];
-        barrett_tail(t, L, T.qv, T.mu, r);
+        reduce_tail(t, L, T, r);
         for (unsigned j = 0; j < L; ++j) Ds[c * RS + j] = r[j];
     }
     __syncthreads();
@@ -1414,7 +1458,7 @@ k4_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0) 
         }
         if (nb > 0) t[nl++] = (u32)buf;
         u32 r[kMaxL + 2];
-        barrett_tail(t, L, T.qv, T.mu, r);
+        reduce_tail(t, L, T, r);
         for (unsigned j = 0; j < L; ++j) Ds[c * RS + j] = r[j];
     }
     __syncthreads();
@@ -1638,7 +1682,7 @@ k4t_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0)
         }
         if (nb > 0) t[nl++] = (u32)buf;
         u32 r[kMaxL + 2];
-        barrett_tail(t, L, T.qv, T.mu, r);
+        reduce_tail(t, L, T, r);
         for (unsigned j = 0; j < L; ++j) Dlo[c * kDsw + j] = r[j];
     }
     __syncthreads();
@@ -2204,6 +2248,24 @@ void fast_build(State* s, const Big& q, unsigned W) {
     T.qv = s->T.qv;            T.mu = s->T.mu;
     T.N = N; T.R = R; T.L = L; T.D = x.D; T.ND = x.ND; T.NDP = x.NDP;
     T.TILE = x.TILE; T.tileLog = x.tileLog;
+    {   // delta = 2^W - q when it fits in a limb (it is tiny: q is the largest prime below 2^W)
+        T.delta = 0; T.W = W;
+        if (W >= 72) {
+            Big pw2(L + 2, 0);
+            pw2[W >> 5] = 1u << (W & 31);
+            u64 borrow = 0;
+            Big dd(L + 2, 0);
+            for (unsigned j = 0; j < L + 2; ++j) {
+                const u64 qj = j < L ? q[j] : 0;
+                const u64 cur = (u64)pw2[j] - qj - borrow;
+                dd[j] = (u32)cur;
+                borrow = (cur >> 63) & 1;
+            }
+            bool small = !borrow;
+            for (unsigned j = 1; j < L + 2; ++j) if (dd[j]) small = false;
+            if (small && dd[0] != 0) T.delta = dd[0];
+        }
+    }
     fx_copy_const(conv);
     {   // tensor-core K1: byte t of 2^(8e+32) mod p, e < 4L, as a [4][Rp][224]-byte table
         const unsigned Rp = (R + 7) & ~7u;
