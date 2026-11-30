@@ -1810,6 +1810,7 @@ struct State {
     std::vector<u32> qlimbs;
     unsigned W = 0;
     std::string diag;        // diagnostic build: reported through the failure of every case
+    unsigned diag_calls = 0;
     void join_bg() { if (bg.joinable()) bg.join(); }
 };
 
@@ -2946,9 +2947,9 @@ void* fherma_init(const fherma::Point& pt) {
         const FastCtx& f = s->fx;
         char buf[1400];
         snprintf(buf, sizeof buf,
-            "DIAG fast=%d R=%u E=%u nt2=%u fusedK4=%d tcK1=%d tcK4=%d l2=%d | full-batch ms: k1=%.1f k2=%.1f k4a=%.1f k4=%.1f tot=%.1f | "
-            "tc trials (0 none,1 slower,2 mismatch,3 error,4 used): k1=%d [%.3f vs base %.3f ms/elem] k4=%d [%.3f] | "
-            "per-elem(B=8) ms: aluK1tot=%.3f tot=%.3f old=%.3f | sms=%d mhz=%.0f ops/clk/SM imadwide=%.1f imad32=%.1f iadd3=%.1f ffma=%.1f mma=%.3f dram=%.0fGB/s | %s",
+            "DIAG fast=%d R=%u E=%u nt2=%u fz=%d tc1=%d tc4=%d l2=%d|FULL ms k1=%.1f k2=%.1f k4a=%.1f k4=%.1f tot=%.1f|"
+            "tc(1slow 2bad 3err 4used) k1=%d %.3f/%.3f k4=%d %.3f|B8 ms/el aluK1=%.3f tot=%.3f old=%.3f|"
+            "sm=%d mhz=%.0f imadw=%.1f imad=%.1f iadd=%.1f ffma=%.1f mma=%.2f dram=%.0f|%.40s",
             (int)f.ok, f.R, f.E, f.nt2, (int)f.fuse4, (int)f.k1_tc, (int)f.k4_tc, (int)f.l2win,
             f.full_k1, f.full_k2, f.full_k4a, f.full_k4b, f.full_total,
             f.tc1_status, f.tc1_ms, f.tc_base_ms, f.tc4_status, f.tc4_ms,
@@ -2984,7 +2985,14 @@ void fherma_h2d(void* state, const fherma::Inputs& in) {
 // The answer stays on the device; fherma_d2h brings it back.
 fherma::Outputs fherma_run(void* state, const fherma::Inputs& in) {
     State* s = static_cast<State*>(state);
-    if (!s->diag.empty()) throw std::runtime_error(s->diag);   // diagnostic build only
+    if (!s->diag.empty()) {   // diagnostic build only: the harness keeps 200 characters of a failure note,
+        const size_t CH = 175;                              // so every case reports one numbered chunk
+        const size_t n = (s->diag.size() + CH - 1) / CH;
+        const size_t k = (s->diag_calls++) % n;
+        char hdr[24];
+        snprintf(hdr, sizeof hdr, "[%zu/%zu] ", k + 1, n);
+        throw std::runtime_error(std::string(hdr) + s->diag.substr(k * CH, CH));
+    }
     const bool inline_io = !s->external;
     if (inline_io) load_inputs(s, in);
     s->external = false;   // must be set again by the next fherma_h2d
