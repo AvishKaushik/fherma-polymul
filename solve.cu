@@ -651,8 +651,9 @@ k1_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
     const bool opb = blockIdx.z != 0;
     const u32* limbs = (opb ? lb : la) + (elem0 + e) * (size_t)N * L;
     u32* res = (opb ? rb : ra) + e * (size_t)R * N;
+    const unsigned D4 = (D + 3) & ~3u;   // digit count padded to a multiple of 4 (padded constants are 0)
     u32* raw = sm;                       // 32 * L staged limbs
-    u32* dig = sm + 32 * kLstage;        // [8][D][32] 28-bit digits
+    u32* dig = sm + 32 * kLstage;        // [8][D4][32] 28-bit digits
 
     // The limbs of run j+1 are loaded into registers while run j is being turned
     // into digits, so the global-memory latency overlaps with useful work.
@@ -684,7 +685,7 @@ k1_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
             const unsigned bit = d * kDigW, a = bit >> 5, sft = bit & 31;
             const u32 lo = raw[c * L + a];
             const u32 hi = (a + 1 < L) ? raw[c * L + a + 1] : 0u;
-            dig[(j * D + d) * 32 + c] = funnel_r(lo, hi, sft) & ((1u << kDigW) - 1);
+            dig[(j * D4 + d) * 32 + c] = funnel_r(lo, hi, sft) & ((1u << kDigW) - 1);
         }
         __syncthreads();
     }
@@ -696,17 +697,26 @@ k1_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
         for (int j = 0; j < 8; ++j)
 #pragma unroll
             for (int pp = 0; pp < 4; ++pp) acc[j][pp] = 0;
-        for (unsigned d = 0; d < D; ++d) {
-            u32 x[8];
+        unsigned offj[8];                                 // 32-bit word offsets of the 8 digit rows
 #pragma unroll
-            for (int j = 0; j < 8; ++j) x[j] = dig[(j * D + d) * 32 + lane];
-            u32 cs[4];
+        for (int j = 0; j < 8; ++j) offj[j] = (unsigned)j * D4 * 32u + lane;
+        unsigned cb[4];
 #pragma unroll
-            for (int pp = 0; pp < 4; ++pp) cs[pp] = c_conv[(qd * 4 + pp) * 64 + d];
+        for (int pp = 0; pp < 4; ++pp) cb[pp] = (qd * 4 + pp) * 64u;
+        for (unsigned d = 0; d < D4; d += 4) {
 #pragma unroll
-            for (int j = 0; j < 8; ++j)
+            for (int u = 0; u < 4; ++u) {                 // immediate offsets: no per-digit address math
+                u32 x[8];
 #pragma unroll
-                for (int pp = 0; pp < 4; ++pp) acc[j][pp] += (u64)x[j] * cs[pp];
+                for (int j = 0; j < 8; ++j) x[j] = dig[offj[j] + d * 32u + (unsigned)u * 32u];
+                u32 cs[4];
+#pragma unroll
+                for (int pp = 0; pp < 4; ++pp) cs[pp] = c_conv[cb[pp] + d + (unsigned)u];
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+#pragma unroll
+                    for (int pp = 0; pp < 4; ++pp) acc[j][pp] += (u64)x[j] * cs[pp];
+            }
         }
 #pragma unroll
         for (int pp = 0; pp < 4; ++pp) {
@@ -1658,7 +1668,7 @@ void fx_copy_prime(const std::vector<fast::PrimeC>& v) {
 }
 #endif
 
-size_t fx_smem_k1(const FastCtx& x) { return ((size_t)32 * fast::kLstage + (size_t)8 * x.D * 32) * 4; }
+size_t fx_smem_k1(const FastCtx& x) { return ((size_t)32 * fast::kLstage + (size_t)8 * ((x.D + 3) & ~3u) * 32) * 4; }
 size_t fx_smem_k2(const FastCtx& x) { return 2 * ((size_t)x.TILE + (x.TILE >> 3) + 8) * 4; }
 size_t fx_smem_k4f(const FastCtx& x) {
     const size_t RS = x.NDP | 1u;
