@@ -1258,6 +1258,32 @@ __global__ void __launch_bounds__(1024, 1) k_bench(unsigned long long* out, unsi
     if (threadIdx.x == 0) { out[blockIdx.x * 2] = (unsigned long long)(t1 - t0); out[blockIdx.x * 2 + 1] = sink; }
 }
 
+#ifndef FHERMA_CPU_EMU
+// Tensor-core int8 throughput: independent m16n8k32 u8 MMAs, 32 warps per SM.
+__global__ void __launch_bounds__(1024, 1) k_bench_mma(unsigned long long* out, unsigned iters, u32 seed) {
+    const u32 a0 = seed * 2654435761u + threadIdx.x, a1 = a0 ^ 0x01020304u, a2 = a0 + 7u, a3 = a0 * 3u;
+    const u32 b0 = a0 ^ 0x55AA55AAu, b1 = a0 + 0x01010101u;
+    int c[8][4];
+#pragma unroll
+    for (int q = 0; q < 8; ++q)
+#pragma unroll
+        for (int r = 0; r < 4; ++r) c[q][r] = q + r;
+    const long long t0 = clock64();
+    for (unsigned i = 0; i < iters; ++i) {
+#pragma unroll
+        for (int q = 0; q < 8; ++q)
+            asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.u8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                         : "+r"(c[q][0]), "+r"(c[q][1]), "+r"(c[q][2]), "+r"(c[q][3])
+                         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    }
+    const long long t1 = clock64();
+    unsigned long long sink = 0;
+#pragma unroll
+    for (int q = 0; q < 8; ++q) sink += (unsigned)(c[q][0] + c[q][1] + c[q][2] + c[q][3]);
+    if (threadIdx.x == 0) { out[blockIdx.x * 2] = (unsigned long long)(t1 - t0); out[blockIdx.x * 2 + 1] = sink; }
+}
+#endif
+
 }  // namespace fast
 
 // ============================================================ host side
@@ -1382,7 +1408,7 @@ struct FastCtx {
     // profile of the chosen configuration, milliseconds per batch element
     double ms_k1 = 0, ms_k2 = 0, ms_k4a = 0, ms_k4b = 0, ms_total = 0, ms_old = 0;
     // device calibration (ops per clock per SM; SM clock in MHz; DRAM copy GB/s)
-    double b_imadwide = 0, b_imad32 = 0, b_iadd = 0, b_ffma = 0, b_mhz = 0, b_dram = 0;
+    double b_imadwide = 0, b_imad32 = 0, b_iadd = 0, b_ffma = 0, b_mhz = 0, b_dram = 0, b_mma = 0;
     int b_sms = 0;
     std::string note;
 };
@@ -1846,7 +1872,7 @@ void fast_build(State* s, const Big& q, unsigned W) {
 
 
 // ops per clock per SM for each instruction class, measured at init (non-emulated)
-struct BenchResult { double imadwide = 0, imad32 = 0, iadd = 0, ffma = 0, sm_mhz = 0, dram_gbps = 0; int sms = 0; };
+struct BenchResult { double imadwide = 0, imad32 = 0, iadd = 0, ffma = 0, sm_mhz = 0, dram_gbps = 0, mma = 0; int sms = 0; };
 #ifdef FHERMA_CPU_EMU
 BenchResult fx_bench() { return BenchResult(); }
 #else
@@ -1882,6 +1908,19 @@ BenchResult fx_bench() {
     r.imad32 = bench_mode<1>(r.sms, d_out, mhz);
     r.iadd = bench_mode<2>(r.sms, d_out, mhz);
     r.ffma = bench_mode<3>(r.sms, d_out, mhz);
+    {   // tensor cores: MMA instructions retired per clock per SM
+        const unsigned iters = 4000;
+        fast::k_bench_mma<<<r.sms, 1024>>>(d_out, iters, 5u);
+        if (cudaDeviceSynchronize() == cudaSuccess) {
+            std::vector<unsigned long long> h(2 * (size_t)r.sms);
+            cudaMemcpy(h.data(), d_out, h.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost);
+            double cyc = 0;
+            for (int i = 0; i < r.sms; ++i) cyc += (double)h[2 * (size_t)i];
+            cyc /= r.sms;
+            r.mma = (32.0 * iters * 8.0) / cyc;       // 32 warps x iters x 8 independent MMAs
+        }
+        cudaGetLastError();
+    }
     cudaFree(d_out);
     // device memory copy bandwidth
     const size_t bytes = (size_t)512 << 20;
@@ -2357,9 +2396,9 @@ void* fherma_init(const fherma::Point& pt) {
                 BenchResult br = fx_bench();
                 FastCtx& f = s->fx;
                 f.b_imadwide = br.imadwide; f.b_imad32 = br.imad32; f.b_iadd = br.iadd; f.b_ffma = br.ffma;
-                f.b_mhz = br.sm_mhz; f.b_dram = br.dram_gbps; f.b_sms = br.sms;
-                fprintf(stderr, "[polymul] device: %d SMs @ %.0f MHz; ops/clk/SM: imad.wide=%.1f imad32=%.1f iadd3=%.1f ffma=%.1f; dram copy %.0f GB/s\n",
-                        br.sms, br.sm_mhz, br.imadwide, br.imad32, br.iadd, br.ffma, br.dram_gbps);
+                f.b_mhz = br.sm_mhz; f.b_dram = br.dram_gbps; f.b_sms = br.sms; f.b_mma = br.mma;
+                fprintf(stderr, "[polymul] device: %d SMs @ %.0f MHz; ops/clk/SM: imad.wide=%.1f imad32=%.1f iadd3=%.1f ffma=%.1f; u8 mma m16n8k32/clk/SM=%.3f; dram copy %.0f GB/s\n",
+                        br.sms, br.sm_mhz, br.imadwide, br.imad32, br.iadd, br.ffma, br.mma, br.dram_gbps);
             }
             fast_build(s, q, pt.W);
             fast_tune(s, pt.W, std::max<unsigned>(1, pt.B));
@@ -2474,6 +2513,7 @@ std::vector<std::pair<std::string, double>> fherma_metrics(void* state) {
     m.emplace_back("ops_clk_sm_imad32", x.b_imad32);
     m.emplace_back("ops_clk_sm_iadd3", x.b_iadd);
     m.emplace_back("ops_clk_sm_ffma", x.b_ffma);
+    m.emplace_back("mma_u8_m16n8k32_per_clk_sm", x.b_mma);
     m.emplace_back("dev_dram_copy_gbps", x.b_dram);
     m.emplace_back("rns_primes", (double)x.R);
     m.emplace_back("elems_per_launch", (double)x.E);
