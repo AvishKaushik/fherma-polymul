@@ -511,7 +511,7 @@ struct FT {                          // tables, passed to kernels by value
     u32 delta, W;                            // delta = 2^W - q if it fits in 32 bits and W >= 72, else 0
     // prime subset of this launch: primes [ps, ps+Rs) of R; partial sums live in accb / vacc between subsets
     unsigned ps, Rs, first, last;
-    unsigned pf1, pf2, pf4;                  // software pipeline: a block of K1/K2/K4 prefetches the data of block (linear id + pf) into L2; 0 = off
+    unsigned pf1, pf2, pf4, pf1t, pf4t, pf1u; // software pipeline: a block of K1/K2/K4/K1t/K4t/K1u prefetches the data of block (linear id + pf) into L2; 0 = off
     u32* accb;                               // [E][N][L+3] unreduced partial CRT value
     float* vacc;                             // [E][N]      partial sum of y_i / p_i
 };
@@ -899,13 +899,43 @@ k1t_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
     u32* A = sm;                                                   // [128][kApitch]
     u32* Rs = sm + kRowsT * kApitch + wid * (8 * kRsPitch);        // this warp's [8][kRsPitch]
 
-    for (unsigned row = wid; row < kRowsT; row += kNW1T) {          // phase A: limb bytes of 128 coefficients
-        const unsigned j = row >> 4, gl = row & 15;
-        const u32* src = limbs + (size_t)(k0 + gl + (size_t)j * TILE) * L;
-        u32* dst = A + row * kApitch;
-        for (unsigned w = lane; w < kApitch; w += 32) dst[w] = (w < L) ? ldin<STREAM>(src + w) : 0u;
+    {   // phase A: limb bytes of 128 coefficients; every load of this warp is issued before any is stored
+        constexpr unsigned kRpw = (kRowsT + kNW1T - 1) / kNW1T;
+        u32 v0[kRpw], v1[kRpw];
+#pragma unroll
+        for (unsigned r = 0; r < kRpw; ++r) {
+            const unsigned row = wid + r * kNW1T;
+            v0[r] = 0u; v1[r] = 0u;
+            if (row < kRowsT) {
+                const unsigned j = row >> 4, gl = row & 15;
+                const u32* src = limbs + (size_t)(k0 + gl + (size_t)j * TILE) * L;
+                if (lane < L) v0[r] = ldin<STREAM>(src + lane);
+                if (lane + 32 < L) v1[r] = ldin<STREAM>(src + lane + 32);
+            }
+        }
+#pragma unroll
+        for (unsigned r = 0; r < kRpw; ++r) {
+            const unsigned row = wid + r * kNW1T;
+            if (row < kRowsT) {
+                u32* dst = A + row * kApitch;
+                dst[lane] = v0[r];
+                if (lane + 32 < kApitch) dst[lane + 32] = v1[r];
+            }
+        }
     }
     __syncthreads();
+    if (!DBG && T.pf1t) {   // the limbs of the block that starts one wave from now
+        const unsigned gxn = gridDim.x, gyn = gridDim.y;
+        const unsigned lin = blockIdx.x + gxn * (blockIdx.y + gyn * blockIdx.z) + T.pf1t;
+        if (lin < gxn * gyn * gridDim.z) {
+            const unsigned nx = lin % gxn, rest = lin / gxn, ny = rest % gyn, nz = rest / gyn;
+            const u32* nlm = (nz ? lb : la) + (elem0 + ny) * (size_t)N * L + (size_t)(nx * 16) * L;
+            for (unsigned q = tid; q < 8 * L; q += kNW1T * 32) {            // 8 runs of 16 rows = 16*L words = L pieces of 64 bytes
+                const unsigned jj = q / L, piece = q - jj * L;
+                FH_PREFETCH_L2(nlm + (size_t)jj * TILE * L + (size_t)piece * 16);
+            }
+        }
+    }
 
     const unsigned g = lane >> 2, c4 = lane & 3;
     const unsigned nks = (4 * L + 31) / 32;                         // k-steps of 32 bytes (<= 7)
@@ -979,6 +1009,135 @@ k1t_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
             }
         }
         __syncwarp();
+    }
+}
+
+// ---------------------------------------------------------------- K1, tensor cores, v2
+// k1t_convert without the staging of the accumulators.  In the MMA result layout a thread holds, for
+// one (row-in-tile, prime) pair, the residues of all 8 m-tiles, i.e. exactly the 8 inputs j = 0..7 of
+// the radix-8 stage of its group; the stage runs in registers.  No shared memory is needed for the
+// results (30 KB per block, 8 warps), so two blocks share a multiprocessor and the loads of one
+// overlap with the matrix products of the other.
+constexpr unsigned kNW1U = 8;        // warps per block; the octets of primes are dealt out round robin
+
+template <bool STREAM, bool DBG>
+__global__ void __launch_bounds__(kNW1U * 32, 2)
+k1u_convert(const u32* __restrict__ la, const u32* __restrict__ lb,
+            u32* __restrict__ ra, u32* __restrict__ rb, FT T, size_t elem0) {
+    DYN_SMEM(u32, sm);
+    const unsigned N = T.N, L = T.L, R = T.Rs, TILE = T.TILE;      // R: primes of this subset
+    const unsigned tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    const unsigned k0 = (DBG ? (blockIdx.x & 63u) : blockIdx.x) * 16;
+    const size_t e = DBG ? (blockIdx.y & 1u) : blockIdx.y;
+    const bool opb = blockIdx.z != 0;
+    const u32* limbs = (opb ? lb : la) + (elem0 + e) * (size_t)N * L;
+    u32* res = (opb ? rb : ra) + e * (size_t)R * N;
+    u32* A = sm;                                                   // [128][kApitch]
+
+    {   // phase A: limb bytes of 128 coefficients; every load of this warp is issued before any is stored
+        constexpr unsigned kRpw = kRowsT / kNW1U;
+        u32 v0[kRpw], v1[kRpw];
+#pragma unroll
+        for (unsigned r = 0; r < kRpw; ++r) {
+            const unsigned row = wid + r * kNW1U;
+            const unsigned j = row >> 4, gl = row & 15;
+            const u32* src = limbs + (size_t)(k0 + gl + (size_t)j * TILE) * L;
+            v0[r] = lane < L ? ldin<STREAM>(src + lane) : 0u;
+            v1[r] = lane + 32 < L ? ldin<STREAM>(src + lane + 32) : 0u;
+        }
+#pragma unroll
+        for (unsigned r = 0; r < kRpw; ++r) {
+            u32* dst = A + (wid + r * kNW1U) * kApitch;
+            dst[lane] = v0[r];
+            if (lane + 32 < kApitch) dst[lane + 32] = v1[r];
+        }
+    }
+    __syncthreads();
+    if (!DBG && T.pf1u) {   // the limbs of the block that starts one wave from now
+        const unsigned gxn = gridDim.x, gyn = gridDim.y;
+        const unsigned lin = blockIdx.x + gxn * (blockIdx.y + gyn * blockIdx.z) + T.pf1u;
+        if (lin < gxn * gyn * gridDim.z) {
+            const unsigned nx = lin % gxn, rest = lin / gxn, ny = rest % gyn, nz = rest / gyn;
+            const u32* nlm = (nz ? lb : la) + (elem0 + ny) * (size_t)N * L + (size_t)(nx * 16) * L;
+            for (unsigned q = tid; q < 8 * L; q += kNW1U * 32) {
+                const unsigned jj = q / L, piece = q - jj * L;
+                FH_PREFETCH_L2(nlm + (size_t)jj * TILE * L + (size_t)piece * 16);
+            }
+        }
+    }
+
+    const unsigned g = lane >> 2, c4 = lane & 3;
+    const unsigned nks = (4 * L + 31) / 32;                         // k-steps of 32 bytes (<= 7)
+    const unsigned nOct = (R + 7) >> 3;
+    for (unsigned o = wid; o < nOct; o += kNW1U) {
+        // B fragments of this octet: column n = g is prime o*8+g
+        u32 bf[4][7][2];
+        {
+            const unsigned pr = T.ps + o * 8 + g;
+#pragma unroll
+            for (int t = 0; t < 4; ++t)
+#pragma unroll
+                for (int ks = 0; ks < 7; ++ks) {
+                    const u32* bp = T.cbT + (size_t)(t * T.Rp + pr) * 56 + ks * 8 + c4;
+                    bf[t][ks][0] = ks < (int)nks ? __ldg(bp) : 0u;
+                    bf[t][ks][1] = ks < (int)nks ? __ldg(bp + 4) : 0u;
+                }
+        }
+        u32 pq[2], pinvq[2], r32q[2];                              // constants of this thread's two columns
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const unsigned pc = o * 8 + 2 * c4 + h;                // local
+            const bool ok = pc < R;
+            pq[h] = ok ? c_prime[T.ps + pc].p : 3u;
+            pinvq[h] = ok ? c_prime[T.ps + pc].pinv : 1u;
+            r32q[h] = ok ? c_prime[T.ps + pc].r32 : 1u;
+        }
+        u32 r[8][4];                                               // [m-tile = j][ (row half) * 2 + column ]
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            int acc[4][4];
+#pragma unroll
+            for (int t = 0; t < 4; ++t)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) acc[t][q] = 0;
+            const u32* ar = A + (m * 16 + g) * kApitch + c4;
+#pragma unroll
+            for (int ks = 0; ks < 7; ++ks) {
+                if (ks >= (int)nks) break;
+                const u32 a0 = ar[ks * 8], a1 = ar[8 * kApitch + ks * 8];
+                const u32 a2 = ar[ks * 8 + 4], a3 = ar[8 * kApitch + ks * 8 + 4];
+#pragma unroll
+                for (int t = 0; t < 4; ++t) mma_u8(acc[t], a0, a1, a2, a3, bf[t][ks][0], bf[t][ks][1]);
+            }
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const u64 sum = (u64)(u32)acc[0][q] + ((u64)(u32)acc[1][q] << 8) +
+                                ((u64)(u32)acc[2][q] << 16) + ((u64)(u32)acc[3][q] << 24);
+                r[m][q] = reduce_acc(sum, pq[q & 1], pinvq[q & 1], r32q[q & 1]);
+            }
+        }
+        // radix-8 forward stages in registers: this thread owns groups gl = g and g + 8 of its two primes
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const unsigned prime = o * 8 + 2 * c4 + h;            // local index inside the subset
+            if (prime < R) {
+                const unsigned gp = T.ps + prime;
+                const u32 p = c_prime[gp].p;
+                u32 w[7], ws[7];
+#pragma unroll
+                for (int i = 0; i < 7; ++i) { w[i] = c_prime[gp].tw[i]; ws[i] = c_prime[gp].tw[7 + i]; }
+#pragma unroll
+                for (int hh = 0; hh < 2; ++hh) {
+                    u32 v[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) v[j] = r[j][hh * 2 + h];
+                    net_fwd<3>(v, w, ws, p, 2 * p);
+                    u32* o2 = res + (size_t)prime * N + k0 + g + 8 * hh;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) o2[(size_t)j * TILE] = v[j];
+                }
+            }
+        }
     }
 }
 
@@ -1678,6 +1837,17 @@ k4t_fused(const u32* __restrict__ ra, u32* __restrict__ out, FT T, size_t elem0)
             sf[j] = fmaf((float)y, rc, sf[j]);
         }
     }
+    if (!DBG && T.pf4t) {   // the rows of the block that starts one wave from now
+        const unsigned lin = blockIdx.x + gridDim.x * blockIdx.y + T.pf4t;
+        if (lin < gridDim.x * gridDim.y) {
+            const unsigned nx = lin % gridDim.x, ny = lin / gridDim.x;
+            const u32* nr = ra + (size_t)ny * R * N + (size_t)nx * 8;
+            for (unsigned q = tid; q < R * 8; q += kT4Thr) {
+                const unsigned i = q >> 3, j = q & 7;
+                FH_PREFETCH_L2(nr + (size_t)i * N + (size_t)j * TILE);
+            }
+        }
+    }
 #pragma unroll
     for (int j = 0; j < 8; ++j) part[(tid >> 3) * 64 + kl + 8 * j] = sf[j];
     __syncthreads();
@@ -1925,6 +2095,7 @@ struct FastCtx {
     unsigned Emax = 8, E = 1, nt2 = 0;
     bool fuse4 = false;      // K4a+K4b fused into one kernel
     bool k1_tc = false;      // tensor-core conversion kernel
+    bool k1_u = false;       // tensor-core conversion kernel without staging (takes precedence over k1_tc)
     bool k4_tc = false;      // tensor-core CRT kernel
     unsigned S = 1, Rs0 = 0; // prime subsets: S requested, Rs0 primes per subset (multiple of 4)
     u32* accb = nullptr;     // [Emax][N][L+3] partial CRT values between subsets
@@ -1936,8 +2107,9 @@ struct FastCtx {
     unsigned dbg = 0;                // diagnostics only: use the redirected kernels
     unsigned pf = 0;                 // prefetch mode: 0 off, 1 = one wave ahead, 2 = two waves, 3 = half a wave
     double pfsweep[3] = {0, 0, 0};   // full-batch ms with pf = 1, 2, 3
+    double k1sweep[3] = {0, 0, 0};   // full-batch ms with the K1 kernel = ALU, tensor cores, tensor cores v2
     unsigned nsm = 0;                // multiprocessors
-    unsigned occ[3] = {1, 1, 1};     // resident blocks per multiprocessor of K1, K2, K4
+    unsigned occ[6] = {1, 1, 1, 1, 1, 1};   // resident blocks per multiprocessor of K1, K2, K4, K1t, K4t, K1u
     unsigned pf_dist(int kern) const {   // blocks between a block and the one whose data it prefetches
         if (!pf || !nsm) return 0;
         const double sc = pf == 1 ? 1.0 : (pf == 2 ? 2.0 : 0.5);
@@ -2248,6 +2420,7 @@ void fx_copy_prime(const std::vector<fast::PrimeC>& v) {
 #endif
 
 size_t fx_smem_k1(const FastCtx& x) { return ((size_t)32 * fast::kLstage + (size_t)8 * ((x.D + 3) & ~3u) * 32) * 4; }
+size_t fx_smem_k1u() { return (size_t)fast::kRowsT * fast::kApitch * 4; }
 size_t fx_smem_k1t() { return ((size_t)fast::kRowsT * fast::kApitch + (size_t)fast::kNW1T * 8 * fast::kRsPitch) * 4; }
 size_t fx_smem_k4t() {
     const size_t region = std::max<size_t>((size_t)4 * 64 * fast::kYpw, (size_t)64 * fast::kDsw * 2);
@@ -2456,7 +2629,7 @@ void fast_build(State* s, const Big& q, unsigned W) {
     x.nt2 = std::max<unsigned>(1, x.TILE / 16);
     x.accb = (u32*)dmalloc((size_t)x.Emax * N * (L + 3) * sizeof(u32));
     x.vacc = (float*)dmalloc((size_t)x.Emax * N * sizeof(float));
-    T.ps = 0; T.Rs = R; T.first = 1; T.last = 1; T.pf1 = T.pf2 = T.pf4 = 0; T.accb = x.accb; T.vacc = x.vacc;
+    T.ps = 0; T.Rs = R; T.first = 1; T.last = 1; T.pf1 = T.pf2 = T.pf4 = T.pf1t = T.pf4t = T.pf1u = 0; T.accb = x.accb; T.vacc = x.vacc;
     x.set_subsets(1);
 #ifndef FHERMA_CPU_EMU
     {
@@ -2481,6 +2654,9 @@ void fast_build(State* s, const Big& q, unsigned W) {
     if (cudaFuncSetAttribute(fast::k1t_convert<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1t()) != cudaSuccess) cudaGetLastError();
     if (cudaFuncSetAttribute(fast::k1t_convert<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1t()) != cudaSuccess) cudaGetLastError();
     if (cudaFuncSetAttribute(fast::k1t_convert<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1t()) != cudaSuccess) cudaGetLastError();
+    if (cudaFuncSetAttribute(fast::k1u_convert<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1u()) != cudaSuccess) cudaGetLastError();
+    if (cudaFuncSetAttribute(fast::k1u_convert<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1u()) != cudaSuccess) cudaGetLastError();
+    if (cudaFuncSetAttribute(fast::k1u_convert<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k1u()) != cudaSuccess) cudaGetLastError();
     if (cudaFuncSetAttribute(fast::k4t_fused<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k4t()) != cudaSuccess) cudaGetLastError();
     if (cudaFuncSetAttribute(fast::k4t_fused<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k4t()) != cudaSuccess) cudaGetLastError();
     ck(cudaFuncSetAttribute(fast::k4_fused<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fx_smem_k4f(x)), "smem k4f");
@@ -2492,6 +2668,12 @@ void fast_build(State* s, const Big& q, unsigned W) {
         if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, fast::k2_ntt<512, false>, 512, fx_smem_k2(x)) == cudaSuccess && nb > 0) x.occ[1] = (unsigned)nb;
         nb = 0;
         if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, fast::k4_fused<false>, 32 * x.nDT, fx_smem_k4f(x)) == cudaSuccess && nb > 0) x.occ[2] = (unsigned)nb;
+        nb = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, fast::k1t_convert<true, false>, fast::kNW1T * 32, fx_smem_k1t()) == cudaSuccess && nb > 0) x.occ[3] = (unsigned)nb;
+        nb = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, fast::k4t_fused<false>, fast::kT4Thr, fx_smem_k4t()) == cudaSuccess && nb > 0) x.occ[4] = (unsigned)nb;
+        nb = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, fast::k1u_convert<true, false>, fast::kNW1U * 32, fx_smem_k1u()) == cudaSuccess && nb > 0) x.occ[5] = (unsigned)nb;
         cudaGetLastError();
     }
 #endif
@@ -2575,7 +2757,7 @@ BenchResult fx_bench() {
 struct Sub { unsigned ps = 0, Rs = 0; bool first = true, last = true; };
 fast::FT fx_ft(const FastCtx& x, const Sub& sb) {
     fast::FT t = x.ft;
-    t.ps = sb.ps; t.Rs = sb.Rs ? sb.Rs : x.R; t.first = sb.first; t.last = sb.last; t.pf1 = x.pf_dist(0); t.pf2 = x.pf_dist(1); t.pf4 = x.pf_dist(2);
+    t.ps = sb.ps; t.Rs = sb.Rs ? sb.Rs : x.R; t.first = sb.first; t.last = sb.last; t.pf1 = x.pf_dist(0); t.pf2 = x.pf_dist(1); t.pf4 = x.pf_dist(2); t.pf1t = x.pf_dist(3); t.pf4t = x.pf_dist(4); t.pf1u = x.pf_dist(5);
     t.accb = x.accb; t.vacc = x.vacc;
     return t;
 }
@@ -2606,8 +2788,23 @@ void fx_launch_k1t(const FastCtx& x, const u32* a, const u32* b, size_t elem0, u
     sync_check("fast k1t");
 #endif
 }
+void fx_launch_k1u(const FastCtx& x, const u32* a, const u32* b, size_t elem0, unsigned E, const Sub& sb) {
+    const fast::FT ft = fx_ft(x, sb);
+    dim3 grid(x.TILE / 16, E, 2);
+#ifdef FHERMA_CPU_EMU
+    emu::launch(grid, dim3(fast::kNW1U * 32), fx_smem_k1u(),
+                [&] { if (ft.last) fast::k1u_convert<true, false>(a, b, x.ra, x.rb, ft, elem0); else fast::k1u_convert<false, false>(a, b, x.ra, x.rb, ft, elem0); });
+#else
+    if (x.dbg) fast::k1u_convert<true, true><<<grid, fast::kNW1U * 32, fx_smem_k1u(), (cudaStream_t)x.stream>>>(a, b, x.ra, x.rb, ft, elem0);
+    else if (ft.last) fast::k1u_convert<true, false><<<grid, fast::kNW1U * 32, fx_smem_k1u(), (cudaStream_t)x.stream>>>(a, b, x.ra, x.rb, ft, elem0);
+    else fast::k1u_convert<false, false><<<grid, fast::kNW1U * 32, fx_smem_k1u(), (cudaStream_t)x.stream>>>(a, b, x.ra, x.rb, ft, elem0);
+    sync_check("fast k1u");
+#endif
+}
 void fx_launch_k1x(const FastCtx& x, const u32* a, const u32* b, size_t elem0, unsigned E, const Sub& sb) {
-    if (x.k1_tc) fx_launch_k1t(x, a, b, elem0, E, sb); else fx_launch_k1(x, a, b, elem0, E, sb);
+    if (x.k1_u) fx_launch_k1u(x, a, b, elem0, E, sb);
+    else if (x.k1_tc) fx_launch_k1t(x, a, b, elem0, E, sb);
+    else fx_launch_k1(x, a, b, elem0, E, sb);
 }
 void fx_launch_k2(const FastCtx& x, unsigned E, const Sub& sb) {
     const fast::FT ft = fx_ft(x, sb);
@@ -3051,6 +3248,11 @@ void fast_tune(State* s, unsigned W, unsigned B) {
     if (!fx_matches(s, t, why)) { x.ok = false; x.note = "fused: " + why; free_test_batch(t); return; }
     x.k1_tc = true;
     if (!fx_matches(s, t, why)) { x.ok = false; x.note = "tensor-core k1: " + why; free_test_batch(t); return; }
+    x.k1_tc = false; x.k1_u = true;
+    if (!fx_matches(s, t, why)) { x.ok = false; x.note = "tensor-core k1 (v2): " + why; free_test_batch(t); return; }
+    x.set_subsets(2);
+    if (!fx_matches(s, t, why)) { x.ok = false; x.note = "tensor-core k1 (v2), two subsets: " + why; free_test_batch(t); return; }
+    x.set_subsets(1); x.k1_u = false; x.k1_tc = true;
     x.k4_tc = true;
     if (!fx_matches(s, t, why)) { x.ok = false; x.note = "tensor-core k4: " + why; free_test_batch(t); return; }
     {   // emulation: prime subsets with every kernel combination
@@ -3072,10 +3274,10 @@ void fast_refine_full(State* s, unsigned B, unsigned W) {
     FastCtx& x = s->fx;
     if (!x.ok || B < 16) return;
     const auto t_start = std::chrono::steady_clock::now();
-    struct Knobs { unsigned E, nt2, S; bool l2, k1, k4; unsigned pf; };
-    auto cur = [&]() { return Knobs{x.E, x.nt2, x.S, x.l2win, x.k1_tc, x.k4_tc, x.pf}; };
+    struct Knobs { unsigned E, nt2, S; bool l2, k1, k4; unsigned pf; bool k1u; };
+    auto cur = [&]() { return Knobs{x.E, x.nt2, x.S, x.l2win, x.k1_tc, x.k4_tc, x.pf, x.k1_u}; };
     auto apply = [&](const Knobs& k) {
-        x.E = k.E; x.nt2 = k.nt2; x.set_subsets(k.S); x.k1_tc = k.k1; x.k4_tc = k.k4; x.pf = k.pf;
+        x.E = k.E; x.nt2 = k.nt2; x.set_subsets(k.S); x.k1_tc = k.k1; x.k1_u = k.k1u; x.k4_tc = k.k4; x.pf = k.pf;
         if (x.l2win != k.l2) { try { fx_set_l2(s, k.l2); } catch (...) { cudaGetLastError(); } }
     };
     const Knobs k0 = cur();
@@ -3138,7 +3340,7 @@ void fast_refine_full(State* s, unsigned B, unsigned W) {
             const unsigned Es[4] = {1, 2, 4, 8};
             const Knobs keep = cur();
             unsigned last_nsub = 0;
-            for (unsigned Sv = 1; Sv <= x.Smax && Sv <= 4; ++Sv) {
+            for (unsigned Sv = 1; Sv <= x.Smax && Sv <= 1; ++Sv) {                // subsets cost 10-15 ms each on the device: not swept
                 x.set_subsets(Sv);
                 if (Sv > 1 && x.nsub() == last_nsub) continue;      // same split as the previous S
                 last_nsub = x.nsub();
@@ -3164,19 +3366,24 @@ void fast_refine_full(State* s, unsigned B, unsigned W) {
         sweep_se();
         if (bestk.pf == 0) try_pf();                                  // the best shape may have changed
 
-        // tensor-core kernels: they matter once the memory traffic is lower
-        for (int which = 0; which < 2; ++which) {
+        // conversion kernel (ALU / tensor cores / tensor cores without staging) and CRT kernel
+        x.k1sweep[bestk.k1u ? 2 : (bestk.k1 ? 1 : 0)] = best;
+        for (int which = 0; which < 4; ++which) {
             Knobs k = bestk;
-            if (which == 0) { if (x.tc1_status == 3) continue; k.k1 = !k.k1; }
-            else            { if (x.tc4_status == 3) continue; k.k4 = !k.k4; }
+            if (which == 0) { if (bestk.k1 || bestk.k1u) { k.k1 = false; k.k1u = false; } else continue; }    // plain ALU kernel
+            else if (which == 1) { if (x.tc1_status == 3 || bestk.k1) continue; k.k1 = true; k.k1u = false; }
+            else if (which == 2) { if (bestk.k1u) continue; k.k1 = false; k.k1u = true; }
+            else { if (x.tc4_status == 3) continue; k.k4 = !k.k4; }
             apply(k);
             try {
                 const double m = timeit();
+                if (which < 3) x.k1sweep[k.k1u ? 2 : (k.k1 ? 1 : 0)] = m;
                 if (m < best * 0.98 && verified()) { best = m; bestk = k; }
             } catch (const std::exception&) { cudaGetLastError(); }
             apply(bestk);
         }
-        if (bestk.k1 != k0.k1 || bestk.k4 != k0.k4) sweep_se();     // the balance changed: look again
+        if (bestk.k1 != k0.k1 || bestk.k4 != k0.k4 || bestk.k1u != k0.k1u) sweep_se();     // the balance changed: look again
+        if (bestk.pf == 0) try_pf();                                  // ... and the prefetch distance of the new kernel mix
 
         // L2 pinning of the twiddle table
         try {
@@ -3467,12 +3674,14 @@ void* fherma_init(const fherma::Point& pt) {
     {   // diagnostic build: abort init and carry the numbers in the error message
         const FastCtx& f = s->fx;
         char buf[1400];
-        int n = snprintf(buf, sizeof buf, "v6 ok%d E%u S%u nt%u fz%d tc%d%d l2%d Sm%u pf%u(%.1f/%.1f/%.1f) o%u%u%u|sw", (int)f.ok, f.E, f.S, f.nt2, (int)f.fuse4,
-                         (int)f.k1_tc, (int)f.k4_tc, (int)f.l2win, f.Smax, f.pf, f.pfsweep[0], f.pfsweep[1], f.pfsweep[2], f.occ[0], f.occ[1], f.occ[2]);
+        int n = snprintf(buf, sizeof buf, "v7 ok%d E%u S%u nt%u fz%d tc%d%d%d l2%d Sm%u pf%u(%.1f/%.1f/%.1f) o%u%u%u%u%u%u|sw", (int)f.ok, f.E, f.S, f.nt2, (int)f.fuse4,
+                         (int)f.k1_tc, (int)f.k1_u, (int)f.k4_tc, (int)f.l2win, f.Smax, f.pf, f.pfsweep[0], f.pfsweep[1], f.pfsweep[2], f.occ[0], f.occ[1], f.occ[2], f.occ[3], f.occ[4], f.occ[5]);
         for (int si = 0; si < 4; ++si) {
+            if (f.sweep[si][0] + f.sweep[si][1] + f.sweep[si][2] + f.sweep[si][3] == 0) continue;
             n += snprintf(buf + n, sizeof buf - n, " S%d:", si + 1);
             for (int ei = 0; ei < 4; ++ei) n += snprintf(buf + n, sizeof buf - n, ei ? "/%.1f" : "%.1f", f.sweep[si][ei]);
         }
+        n += snprintf(buf + n, sizeof buf - n, " K1[%.1f/%.1f/%.1f]", f.k1sweep[0], f.k1sweep[1], f.k1sweep[2]);
         n += snprintf(buf + n, sizeof buf - n, "|F k1=%.1f k2=%.1f k4=%.1f t=%.1f|b E%u k1=%.1f k2=%.1f k4=%.1f|L2 k1=%.1f k2=%.1f k4=%.1f|i=%.1fs %.20s",
                       f.full_k1, f.full_k2, f.full_k4a + f.full_k4b, f.full_total, f.E_base, f.prof_base[0], f.prof_base[1], f.prof_base[2],
                       f.prof_l2[0], f.prof_l2[1], f.prof_l2[2], f.init_s, f.note.c_str());
@@ -3590,7 +3799,7 @@ std::vector<std::pair<std::string, double>> fherma_metrics(void* state) {
     m.emplace_back("elems_per_launch", (double)x.E);
     m.emplace_back("prime_subsets", (double)x.S);
     m.emplace_back("k4_fused", x.fuse4 ? 1.0 : 0.0);
-    m.emplace_back("k1_tensor_core", x.k1_tc ? 1.0 : 0.0);
+    m.emplace_back("k1_tensor_core", (x.k1_tc || x.k1_u) ? 1.0 : 0.0);
     m.emplace_back("k4_tensor_core", x.k4_tc ? 1.0 : 0.0);
     m.emplace_back("ms_per_elem_total_with_alu_k1", x.ms_k1_alu);
     m.emplace_back("l2_window", x.l2win ? 1.0 : 0.0);
